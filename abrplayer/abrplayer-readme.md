@@ -258,17 +258,21 @@ GET /api/play/txUrl?stream=demo1-fwh_standard_hevc
 
 ```javascript
 const CONFIG = {
-  SCRIPT_VERSION: 'v1.0.21',
+  SCRIPT_VERSION: 'v1.0.22',
   ABR_SWITCH_COOLDOWN_MS: 50000,
   MONITOR_INTERVAL_MS: 2000,
   UPGRADE_PROBE_INTERVAL_MS: 12000,
   AUDIO_ONLY_RECONNECT_DELAY_MS: 8000,
   AUDIO_ONLY_RECONNECT_MAX_ATTEMPTS: 2,
   UPGRADE_CONFIRM_COUNT: 1,
+  AUDIO_ONLY_UPGRADE_CONFIRM_COUNT: 2,
+  AUDIO_ONLY_UPGRADE_MIN_DWELL_MS: 15000,
   DOWNGRADE_CONFIRM_COUNT: 3,
   SEVERE_DOWNGRADE_CONFIRM_COUNT: 1,
   UPGRADE_PROBATION_MS: 15000,
-  UPGRADE_BACKOFF_MS: 90000,
+  UPGRADE_FAILURE_BACKOFF_MS: [90000, 180000, 600000],
+  UPGRADE_FAILURE_RESET_MS: 60000,
+  SWITCH_START_TIMEOUT_MS: 15000,
   HEVC_BACKOFF_MS: 300000,
   NETWORK_ERROR_GRACE_MS: 60000,
   BITRATE_DOWN_FACTOR: 0.6,
@@ -278,10 +282,10 @@ const CONFIG = {
 
 ```javascript
 const UPGRADE_THRESHOLDS_KBPS = {
-  bottom: 300,
-  economic: 600,
-  standard: 1500,
-  high: 3000
+  bottom: 1000,
+  economic: 1200,
+  standard: 2500,
+  high: 3500
 };
 
 const DOWNGRADE_THRESHOLDS_KBPS = {
@@ -293,11 +297,19 @@ const DOWNGRADE_THRESHOLDS_KBPS = {
 };
 ```
 
-升级确认次数为 1。降级落点固定：1440p → 720p、1080p → 360p 跳一档；
+升级确认次数为 1；从 audio-only 升回视频更保守：至少停留 15 s，且需要 2 个
+连续好样本。升档失败（切流 15 s 未起播、致命错误、观察期内回滚）后暂停自动
+升档 90 s / 180 s / 600 s（按连续失败次数递增），视频档稳定播放 60 s 后清零。
+
+降级落点固定：1440p → 720p、1080p → 360p 跳一档；
 720p → 360p 只降一档（视频档不直接跳 audio）；360p → audio 再降一档。
 探针只决定“要不要降”，不决定降到哪一档。1440p/1080p 的降级跨 2 档，
 按 `SEVERE_DOWNGRADE_CONFIRM_COUNT = 1` 立即执行；720p/360p 的降级跨 1 档，
 需要 `DOWNGRADE_CONFIRM_COUNT = 3` 个连续样本。卡顿触发的降级用同样落点。
+
+切流超时：ABR 自己的切流若 15 s 内没有收到 `playing`，会按固定落点再降一档
+（720p → 360p、360p → audio），不必等 embed 的 20 s 播放超时；audio 切流
+超时则转为 8 s 重连（最多 2 次）。
 
 起播档位：auto 模式优先按上次 ABR 实际播放的档位起播（保存在 30 天有效的
 `phil_abr_restart_quality` cookie，只记录 `economic` / `standard` / `high`）。
@@ -418,7 +430,7 @@ localStorage key: abrplayer:fallbackSnapshot
 2. `-2004` 且流名包含下划线：尝试 legacy 流名回退。
 3. HEVC 网络异常：按网络问题降级，不进入 HEVC backoff。
 4. HEVC 非网络错误：回退到 H.264 standard 并进入 HEVC backoff。
-5. 其他 fatal error：强制降到 bottom。
+5. 其他 fatal error：15 s 观察期内回到升级前的档位，否则强制降到 bottom；并暂停自动升档 90 s / 180 s / 600 s（按连续失败次数递增）。
 
 ## StatAPI 上报
 

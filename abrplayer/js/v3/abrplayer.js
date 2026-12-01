@@ -1,6 +1,6 @@
 const CONFIG = {
   DEBUG: true,
-  SCRIPT_VERSION: 'v1.0.21',
+  SCRIPT_VERSION: 'v1.0.22',
   ABR_SWITCH_COOLDOWN_MS: 50000,
   MONITOR_INTERVAL_MS: 2000,
   UPGRADE_PROBE_INTERVAL_MS: 12000,
@@ -12,10 +12,21 @@ const CONFIG = {
   AUDIO_ONLY_RECONNECT_DELAY_MS: 8000,
   AUDIO_ONLY_RECONNECT_MAX_ATTEMPTS: 2,
   UPGRADE_CONFIRM_COUNT: 1,
+  // Audio-only is the last rung, so leaving it is deliberately slow: stay for a
+  // while, then require more than one good probe. Otherwise a single optimistic
+  // probe flips audio -> 360p -> -2004 -> audio in a loop.
+  AUDIO_ONLY_UPGRADE_CONFIRM_COUNT: 2,
+  AUDIO_ONLY_UPGRADE_MIN_DWELL_MS: 15000,
   DOWNGRADE_CONFIRM_COUNT: 3,
   SEVERE_DOWNGRADE_CONFIRM_COUNT: 1,
   UPGRADE_PROBATION_MS: 15000,
-  UPGRADE_BACKOFF_MS: 90000,
+  // A failed upgrade is retried with an increasing wait: 90 s, 3 min, 10 min.
+  UPGRADE_FAILURE_BACKOFF_MS: [90000, 180000, 600000],
+  // A video rung that stays up this long clears the failure counter.
+  UPGRADE_FAILURE_RESET_MS: 60000,
+  // Abort an ABR switch that has not painted in this long instead of waiting
+  // for the 20 s embed timeout with a frozen frame on screen.
+  SWITCH_START_TIMEOUT_MS: 15000,
   HEVC_BACKOFF_MS: 300000,
   NETWORK_ERROR_GRACE_MS: 60000,
   BITRATE_DOWN_FACTOR: 0.6,
@@ -28,11 +39,15 @@ const CONFIG = {
   DEFAULT_FALLBACK_STREAM: 'demo1-fwh_audio'
 };
 
+// Thresholds are keyed by the rung currently playing: `bottom` is the bandwidth
+// required to leave audio-only, `economic` the bandwidth required to leave
+// 360p, and so on. They are intentionally well above the downgrade threshold of
+// the same rung so a link that just dropped cannot immediately climb back.
 const UPGRADE_THRESHOLDS_KBPS = {
-  bottom: 300,
-  economic: 600,
-  standard: 1500,
-  high: 3000
+  bottom: 1000,
+  economic: 1200,
+  standard: 2500,
+  high: 3500
 };
 
 const DOWNGRADE_THRESHOLDS_KBPS = {
@@ -125,6 +140,7 @@ let playerMuted = getCookie('phil_player_muted') === '1';
 let lastAudioDebugLogTime = 0;
 let audioOnlyReconnectTimer = null;
 let audioOnlyReconnectAttempts = 0;
+let switchWatchdogTimer = null;
 let localAudioOnlyMode = false;
 let localAudioOnlySourceStream = null;
 let resolutionMonitorEl = null;
@@ -155,6 +171,9 @@ const ABRState = {
   lastUpgradeTime: 0,
   lastUpgradeFromStream: null,
   upgradeBackoffUntil: 0,
+  upgradeFailureCount: 0,
+  audioOnlySince: 0,
+  lastSwitchType: null,
   hevcBackoffUntil: 0
 };
 
@@ -377,6 +396,30 @@ function shouldRollbackUpgrade() {
         && Date.now() - ABRState.lastUpgradeTime <= CONFIG.UPGRADE_PROBATION_MS;
 }
 
+// A rung that just died (player error, failed switch, rollback) is not a place
+// to return to a few seconds later. Each consecutive failure waits longer, so a
+// link hovering around a rung boundary settles on the lower rung instead of
+// flip-flopping audio <-> video.
+function markUpgradeFailure(reason) {
+    const steps = CONFIG.UPGRADE_FAILURE_BACKOFF_MS;
+    ABRState.upgradeFailureCount = Math.min(ABRState.upgradeFailureCount + 1, steps.length);
+    const delay = steps[ABRState.upgradeFailureCount - 1] || steps[steps.length - 1];
+    const until = Date.now() + delay;
+    ABRState.upgradeBackoffUntil = Math.max(ABRState.upgradeBackoffUntil, until);
+    console.warn(`[ABR] Automatic upgrades paused for ${Math.round(delay / 1000)}s after failure #${ABRState.upgradeFailureCount} (${reason}).`);
+}
+
+function resetUpgradeFailureState() {
+    ABRState.upgradeFailureCount = 0;
+    ABRState.upgradeBackoffUntil = 0;
+}
+
+// Leaving audio-only needs both a dwell time and more than one good probe.
+function audioOnlyUpgradeAllowed(now) {
+    if (!ABRState.audioOnlySince) return true;
+    return now - ABRState.audioOnlySince >= CONFIG.AUDIO_ONLY_UPGRADE_MIN_DWELL_MS;
+}
+
 function clearUpgradeProbeState() {
     ABRState.consecutiveHighCount = 0;
     ABRState.consecutiveProbeLowCount = 0;
@@ -565,6 +608,43 @@ function clearAudioOnlyReconnectTimer() {
         clearTimeout(audioOnlyReconnectTimer);
         audioOnlyReconnectTimer = null;
     }
+}
+
+function clearSwitchWatchdog() {
+    if (switchWatchdogTimer) {
+        clearTimeout(switchWatchdogTimer);
+        switchWatchdogTimer = null;
+    }
+}
+
+// An ABR switch that never paints would otherwise sit on the frozen frame until
+// the embed's 20 s play timeout. Bail out to the next rung below sooner.
+function armSwitchWatchdog(player) {
+    clearSwitchWatchdog();
+    const switchType = ABRState.lastSwitchType;
+    ABRState.lastSwitchType = null;
+    if (!switchType || switchType === 'manual') return;
+    if (!autoSelectActive) return;
+    switchWatchdogTimer = setTimeout(function () {
+        switchWatchdogTimer = null;
+        if (tcplayer !== player || !ABRState.isSwitching || !autoSelectActive) return;
+        if (isAudioOnlyStream(ABRState.currentStream, currentWebrtcUrl)) {
+            // Audio-only has no lower rung to fall back to: retry the stream
+            // instead, and cap the retries in scheduleAudioOnlyReconnect().
+            ABRState.isSwitching = false;
+            console.warn(`[ABR] Audio-only switch did not start within ${CONFIG.SWITCH_START_TIMEOUT_MS} ms; scheduling a retry.`);
+            scheduleAudioOnlyReconnect(`switch to ${ABRState.currentStream} did not start`);
+            return;
+        }
+        const currentIndex = getCurrentStreamIndex();
+        if (currentIndex < 0) return;
+        const reason = `switch to ${ABRState.currentStream} (${switchType}) did not start within ${CONFIG.SWITCH_START_TIMEOUT_MS} ms`;
+        markUpgradeFailure(reason);
+        const target = getDowngradeTargetStreamName(currentIndex) || CONFIG.DEFAULT_FALLBACK_STREAM;
+        console.warn(`[ABR] Stalled switch aborted. ${ABRState.currentStream} -> ${target}`);
+        ABRState.isSwitching = true;
+        safeSwitchToStream(target, 'downgrade');
+    }, CONFIG.SWITCH_START_TIMEOUT_MS);
 }
 
 function scheduleAudioOnlyReconnect(reason) {
@@ -785,7 +865,6 @@ function resolveBandwidthTestUrls() {
 function playbackHealthyForUpgrade() {
     const now = Date.now();
     const audioOnly = isAudioOnlyStream(ABRState.currentStream, currentWebrtcUrl);
-    if (now < ABRState.upgradeBackoffUntil) return false;
     if (!audioOnly && ABRState.lastStallTime && now - ABRState.lastStallTime < CONFIG.UPGRADE_PROBATION_MS) return false;
     if (!audioOnly && ABRState.lastErrorTime && now - ABRState.lastErrorTime < CONFIG.UPGRADE_PROBATION_MS) return false;
     return true;
@@ -805,9 +884,22 @@ async function maybeProbeAndUpgrade() {
     }
 
     const now = Date.now();
+    const currentProfile = STREAM_LADDER[currentIndex];
+    // A rung that just plays without failing is proof the link recovered.
+    if (ABRState.upgradeFailureCount > 0
+        && getQualityRank(currentProfile) > 0
+        && now - ABRState.lastSwitchTime >= CONFIG.UPGRADE_FAILURE_RESET_MS) {
+        resetUpgradeFailureState();
+    }
     if (now < ABRState.zeroBandwidthBackoffUntil) {
         console.log(`[BW] Skip probe after 0 kbps result until ${new Date(ABRState.zeroBandwidthBackoffUntil).toISOString()}`);
         return;
+    }
+    // Nothing to downgrade below audio-only, so keep the link quiet while the
+    // upgrade dwell or the failure backoff is still running.
+    if (isAudioOnlyStream(ABRState.currentStream, currentWebrtcUrl)) {
+        if (now < ABRState.upgradeBackoffUntil) return;
+        if (!audioOnlyUpgradeAllowed(now)) return;
     }
     if (now - ABRState.lastProbeTime < CONFIG.UPGRADE_PROBE_INTERVAL_MS) return;
 
@@ -830,7 +922,16 @@ async function maybeProbeAndUpgrade() {
         return;
     }
 
-    const currentProfile = STREAM_LADDER[currentIndex];
+    // Downgrades stay available while upgrades are paused; only the climb back
+    // up waits for the failure backoff to expire.
+    if (Date.now() < ABRState.upgradeBackoffUntil) {
+        if (ABRState.consecutiveHighCount > 0) {
+            console.log(`[ABR] Upgrade paused until ${new Date(ABRState.upgradeBackoffUntil).toISOString()} after ${ABRState.upgradeFailureCount} failure(s).`);
+        }
+        ABRState.consecutiveHighCount = 0;
+        return;
+    }
+
     if (getQualityRank(currentProfile) >= QUALITY_ORDER.length - 1) {
         ABRState.consecutiveHighCount = 0;
         return;
@@ -842,12 +943,16 @@ async function maybeProbeAndUpgrade() {
     const nextStream = getNextQualityStreamName(currentProfile);
     if (!nextStream) return;
 
+    const confirmCount = audioOnly
+        ? CONFIG.AUDIO_ONLY_UPGRADE_CONFIRM_COUNT
+        : CONFIG.UPGRADE_CONFIRM_COUNT;
+
     if (kbps >= threshold) {
         ABRState.consecutiveHighCount++;
         ABRState.consecutiveLowCount = 0;
         ABRState.consecutiveProbeLowCount = 0;
-        logAbrProbeProgress(`[ABR] Upgrade probe good x${ABRState.consecutiveHighCount}/${CONFIG.UPGRADE_CONFIRM_COUNT}: ${kbps} >= ${threshold} kbps`);
-        if (ABRState.consecutiveHighCount >= CONFIG.UPGRADE_CONFIRM_COUNT) {
+        logAbrProbeProgress(`[ABR] Upgrade probe good x${ABRState.consecutiveHighCount}/${confirmCount}: ${kbps} >= ${threshold} kbps`);
+        if (ABRState.consecutiveHighCount >= confirmCount) {
             performUpgrade(nextStream, `probe bandwidth stable: ${kbps} >= ${threshold} kbps`);
         }
     } else {
@@ -863,6 +968,12 @@ function performDowngrade(reason, force = false, measuredKbps = 0) {
     let targetStream = CONFIG.DEFAULT_FALLBACK_STREAM;
 
     if (force) {
+        // A fatal player error means the current rung cannot hold on this link.
+        // Record it so the ABR does not climb straight back into the same error,
+        // and prefer returning to the rung we upgraded from when there is one.
+        const rollback = shouldRollbackUpgrade() ? ABRState.lastUpgradeFromStream : null;
+        markUpgradeFailure(reason);
+        if (rollback) targetStream = rollback;
         console.warn(`[ABR] urgent DOWNGRADE triggered! ${reason}. ${ABRState.currentStream} -> ${targetStream}`);
         ABRState.isSwitching = true;
         safeSwitchToStream(targetStream, 'downgrade');
@@ -887,7 +998,7 @@ function performDowngrade(reason, force = false, measuredKbps = 0) {
 
     if (shouldRollbackUpgrade()) {
         targetStream = ABRState.lastUpgradeFromStream;
-        ABRState.upgradeBackoffUntil = Date.now() + CONFIG.UPGRADE_BACKOFF_MS;
+        markUpgradeFailure(`rollback during probation: ${reason}`);
         console.warn(`[ABR] rollback upgrade during probation. Backoff until ${new Date(ABRState.upgradeBackoffUntil).toISOString()}`);
     } else if (measuredKbps > 0) {
         targetStream = selectDowngradeStreamForCurrent(measuredKbps) || getDowngradeTargetStreamName(currentIndex) || getPreviousQualityStreamName(currentIndex);
@@ -908,6 +1019,10 @@ function performDowngrade(reason, force = false, measuredKbps = 0) {
 function performUpgrade(targetStream, reason) {
     if (!autoSelectActive) return;
     if (ABRState.isSwitching) return;
+    if (Date.now() < ABRState.upgradeBackoffUntil) {
+        console.log(`[ABR] Upgrade ignored during failure backoff (${reason}).`);
+        return;
+    }
     const audioOnly = isAudioOnlyStream(ABRState.currentStream, currentWebrtcUrl);
     if (!audioOnly && checkCooldown()) {
         console.log(`[ABR] Upgrade ignored due to cooldown. Reason: ${reason}`);
@@ -946,6 +1061,7 @@ const playerHandlers = {
 function destroyPlayer() {
   if (monitorTimer) { clearInterval(monitorTimer); monitorTimer = null; }
   if (playTimer) { clearInterval(playTimer); playTimer = null; }
+  clearSwitchWatchdog();
   clearAudioOnlyReconnectTimer();
   localAudioOnlyMode = false;
   localAudioOnlySourceStream = null;
@@ -998,6 +1114,8 @@ function attachPlayer(options) {
   const audioOnly = !!options.audioOnly || isAudioOnlyStream(ABRState.currentStream, options.source);
   localAudioOnlyMode = audioOnly;
   localAudioOnlySourceStream = audioOnly ? (options.audioOnlySourceStream || getBareStreamNameFromUrl(options.source) || null) : null;
+  // Freshly entering audio-only (or reconnecting it) restarts the upgrade dwell.
+  ABRState.audioOnlySince = audioOnly ? Date.now() : 0;
   setVideoPlaybackVisible(!audioOnly);
   if (audioOnly && typeof renderAudioFallbackSnapshot === 'function') {
     // Show the last captured frame immediately instead of a blank player.
@@ -1035,6 +1153,7 @@ function attachPlayer(options) {
   }
   if (typeof armPlayResultTimer === 'function') armPlayResultTimer();
   const player = tcplayer;
+  armSwitchWatchdog(player);
   applyPlayerAudioSettings();
   try {
       player.ready(function() {
@@ -1103,6 +1222,7 @@ function attachPlayer(options) {
         if (evt === 'play') {
           startPlayTime = Date.now();
         } else if (evt === 'playing') {
+          clearSwitchWatchdog();
           const runtimeAudioOnly = audioOnly || localAudioOnlyMode || isAudioOnlyStream(ABRState.currentStream, currentWebrtcUrl);
           if (!runtimeAudioOnly) {
             // Fixed canvas: fwh = 1280x720, fwv = 720x1280 (see getCanvasProfile).
@@ -1158,6 +1278,7 @@ function attachPlayer(options) {
           ABRState.consecutiveHighCount = 0;
 
         } else if (evt === 'error') {
+            clearSwitchWatchdog();
             const errCode = event && event.data && event.data.code;
             const audioOnlyError = isAudioOnlyStream(ABRState.currentStream, currentWebrtcUrl);
             const logFn = audioOnlyError ? console.warn : console.error;
@@ -1280,6 +1401,8 @@ async function safeSwitchToStream(streamKey, switchType = 'manual') {
   const sourceSuffix = playbackStreamKey !== streamKey ? ` via ${playbackStreamKey}` : '';
   console.log(`[Switch] Executing switch to: ${streamKey}${sourceSuffix}`);
   ABRState.currentStream = streamKey;
+  ABRState.lastSwitchType = switchType;
+  if (switchType === 'manual') resetUpgradeFailureState();
   rememberAbrPlaybackQuality(streamKey);
   currentWebrtcUrl = url;
   const webrtcInput = document.getElementById('webrtc');
