@@ -150,6 +150,22 @@ function getBareStreamNameFromUrl(url) {
     return streamName ? streamName.replace(/^live\//, '') : null;
 }
 
+// Mask the signature but keep host/path/txTime, so a manual pick and an ABR
+// switch can be compared from the console: they must resolve the same URL.
+function describePlaybackUrlForLog(url) {
+    if (!url) return '(none)';
+    try {
+        const u = new URL(url);
+        const parts = [];
+        u.searchParams.forEach((value, key) => {
+            parts.push(/secret|token|sign|key/i.test(key) ? `${key}=***` : `${key}=${value}`);
+        });
+        return `${u.protocol}//${u.host}${u.pathname}${parts.length ? '?' + parts.join('&') : ''}`;
+    } catch (e) {
+        return String(url).replace(/(txSecret|secret|token)=[^&]+/gi, '$1=***');
+    }
+}
+
 function cacheWebrtcUrlForStream(stream, url) {
     if (!stream || !url) return;
     try {

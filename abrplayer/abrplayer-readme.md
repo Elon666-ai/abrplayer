@@ -258,7 +258,7 @@ GET /api/play/txUrl?stream=demo1-fwh_standard_hevc
 
 ```javascript
 const CONFIG = {
-  SCRIPT_VERSION: 'v1.0.29',
+  SCRIPT_VERSION: 'v1.0.30',
   ABR_SWITCH_COOLDOWN_MS: 50000,
   MONITOR_INTERVAL_MS: 2000,
   UPGRADE_PROBE_INTERVAL_MS: 12000,
@@ -352,6 +352,20 @@ ABR 切流与手动选档同路径（v1.0.28）：`safeSwitchToStream()` 先打�
 dispose provider → 清 DOM」拆除。
 只有重试仍失败（或该档已经出过画、属于真实劣化）才走 `markUpgradeFailure` + 固定落点
 降档；升级途中未出画的失败仍走观察期回滚。
+
+SDK 重连预算与 `-2004`（v1.0.30）：`-2004` 是 TXLivePlayer 的 `PLAY_ERR_SERVER_DISCONNECT`
+（连接断开），只有在它自己的 `connectRetryCount` 次重连（间隔 `connectRetryDelay`，每次
+`connectTimeout`）全部耗尽后才会上报；地址/签名问题走 `-2002`/`-2003`，`-2001` 是浏览器
+不支持。`webrtcConfig` 因此保留 SDK 的重试预算（`connectTimeout 5 s`、`connectRetryDelay 1 s`、
+`connectRetryCount 3`），不再压到 1 次——旧值在链路刚恢复时约 11 s 就放弃，而同一时刻手动
+重选档位 2 s 就能连上。同时看门狗把播放器正在上报的 WebRTC 生命周期事件（`debug` 里的
+`1001`–`1008`，如 `1005` 表示 SDK 正在自行重连）也当作进展：一整窗内还有这类事件时只延长
+观察窗，不重建播放器，避免把 SDK 的重连循环清零。
+
+目标地址对比（v1.0.30）：`safeSwitchToStream()` 打印 `[Switch] target URL: ...`，手动
+`startLevelStream()` 打印 `[Init] target URL: ...`；`describePlaybackUrlForLog()` 只把
+`txSecret` 之类的签名参数换成 `***`，保留 host / path / `txTime`，可直接核对 ABR 与手动
+是否解析出同一个地址。
 
 起播档位：auto 模式优先按上次 ABR 实际播放的档位起播（保存在 30 天有效的
 `phil_abr_restart_quality` cookie，只记录 `economic` / `standard` / `high`）。
@@ -467,6 +481,10 @@ localStorage key: abrplayer:fallbackSnapshot
 ```text
 14, 1001, 1002, -2001, -2004, -2005
 ```
+
+`-2004` = `PLAY_ERR_SERVER_DISCONNECT`（服务器 / WebRTC 连接断开，SDK 重试耗尽后上报），
+不是地址无效；地址/签名问题表现为 `-2002`（拉流失败）、`-2003`（播放失败），
+`-2001` 是浏览器不支持。
 
 处理顺序：
 

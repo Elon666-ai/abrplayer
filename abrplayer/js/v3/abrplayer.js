@@ -1,6 +1,6 @@
 const CONFIG = {
   DEBUG: true,
-  SCRIPT_VERSION: 'v1.0.29',
+  SCRIPT_VERSION: 'v1.0.30',
   ABR_SWITCH_COOLDOWN_MS: 50000,
   MONITOR_INTERVAL_MS: 2000,
   UPGRADE_PROBE_INTERVAL_MS: 12000,
@@ -795,6 +795,18 @@ function armSwitchWatchdog(player, switchType, delayMs) {
                 armSwitchWatchdog(player, switchType);
                 return;
             }
+            const lastConnectEvent = Number(player.__abrLastConnectEventAt) || 0;
+            if (lastConnectEvent && Date.now() - lastConnectEvent < timeoutMs) {
+                // The SDK is still handshaking or retrying its own connection
+                // (1005 server-reconnect / 1007 pull-begin / 1008 pull-success).
+                // Rebuilding now would restart that retry loop from zero, which
+                // is exactly what a manual re-pick effectively gives it.
+                const code = player.__abrLastConnectCode;
+                console.warn(`[ABR] Switch to ${target} is still connecting after ${timeoutMs} ms (last WebRTC event ${code}); extending the deadline.`);
+                if (typeof armPlayResultTimer === 'function') armPlayResultTimer(timeoutMs + CONFIG.SWITCH_START_TIMEOUT_MS);
+                armSwitchWatchdog(player, switchType);
+                return;
+            }
             // No data at all: reconnect the same rung, exactly like a manual
             // switch, so the ladder does not move for a bad handshake.
             console.warn(`[ABR] Switch to ${target} did not start within ${timeoutMs} ms; reconnecting the same rung.`);
@@ -1296,6 +1308,20 @@ const playerHandlers = {
   events: new Map()
 };
 
+// TXLivePlayer WebRTC lifecycle codes delivered through TCPlayer's `debug`
+// event. 1005 means the SDK itself is reconnecting; seeing any of these while a
+// switch is settling means "still connecting", not "dead".
+const WEBRTC_EVENT_NAMES = {
+  1001: 'stream-begin',
+  1002: 'server-connected',
+  1003: 'play-begin',
+  1004: 'play-stop',
+  1005: 'server-reconnect',
+  1006: 'stream-empty',
+  1007: 'pull-begin',
+  1008: 'pull-success'
+};
+
 function destroyPlayer() {
   if (monitorTimer) { clearInterval(monitorTimer); monitorTimer = null; }
   if (playTimer) { clearInterval(playTimer); playTimer = null; }
@@ -1368,9 +1394,15 @@ function attachPlayer(options) {
   const cfg = {
     autoplay: true,
     webrtcConfig: {
+      // TXLivePlayer reports -2004 (PLAY_ERR_SERVER_DISCONNECT) only after its
+      // own reconnect attempts are exhausted: connectRetryCount retries spaced
+      // connectRetryDelay apart, each with connectTimeout to connect. Its
+      // internal default is 3; with 1 the player gave up after ~11 s at the
+      // exact moment the link was recovering, while a manual quality re-pick
+      // seconds later connected in ~2 s. Keep the SDK's own budget.
       connectTimeout: 5,
       connectRetryDelay: 1,
-      connectRetryCount: 1,
+      connectRetryCount: 3,
       receiveVideo: !audioOnly,
       receiveAudio: true,
       fallback: false,
@@ -1396,6 +1428,7 @@ function attachPlayer(options) {
   }
   if (typeof armPlayResultTimer === 'function') armPlayResultTimer();
   const player = tcplayer;
+  const attachAt = Date.now();
   armSwitchWatchdog(player);
   // A freshly attached player (initial start or an ABR switch) owns the link
   // for the next few seconds; keep the bandwidth probe out of it.
@@ -1424,6 +1457,14 @@ function attachPlayer(options) {
     try {
       const d = event && event.data;
       if (!d) return;
+      if (d.code >= 1001 && d.code <= 1008) {
+          // Connection lifecycle. A switch is only dead when none of these has
+          // arrived for a full window; fresh ones mean the SDK is connecting or
+          // retrying, so the watchdog must not rebuild the player underneath it.
+          player.__abrLastConnectEventAt = Date.now();
+          player.__abrLastConnectCode = d.code;
+          console.log(`[WebRTC] event=${d.code} ${WEBRTC_EVENT_NAMES[d.code] || ''} after ${Date.now() - attachAt} ms (${ABRState.currentStream || 'stream'})`);
+      }
       if (d.code === 1009) {
           stBuffTime = Date.now();
       } 
@@ -1446,6 +1487,11 @@ function attachPlayer(options) {
     if (tcplayer !== player) return;
     try {
       const data = event.data;
+      if (!player.__abrFirstStatsAt) {
+        player.__abrFirstStatsAt = Date.now();
+        const audioActive = hasActiveAudioStats(data && data.audio);
+        console.log(`[Stats] first data after ${Date.now() - attachAt} ms (audio=${audioActive ? 'yes' : 'no'}, video=${Number(data && data.video && data.video.bitrate) || 0})`);
+      }
       const vBitrate = (data.video && data.video.bitrate) ? parseInt(data.video.bitrate / 1000) : 0;
       ABRState.currentReceiveKbps = vBitrate; 
       logAudioStats(data);
@@ -1547,6 +1593,9 @@ function attachPlayer(options) {
             const audioOnlyError = isAudioOnlyStream(ABRState.currentStream, currentWebrtcUrl);
             const logFn = audioOnlyError ? console.warn : console.error;
             logFn(`[Player Error] CODE:${errCode}`);
+            if (errCode === -2004) {
+                console.warn('[ABR] -2004 = PLAY_ERR_SERVER_DISCONNECT: TXLivePlayer exhausted its WebRTC reconnect attempts (connectRetryCount 3, connectRetryDelay 1 s). It is a connection failure, not an invalid URL: a bad stream/address surfaces as -2002 (pull failed) or -2003 (play failed).');
+            }
             ABRState.lastErrorTime = Date.now();
             ABRState.lastErrorCode = errCode;
             // Whatever comes next (retry, fallback, downgrade), it needs the
@@ -1673,6 +1722,9 @@ async function safeSwitchToStream(streamKey, switchType = 'manual') {
           ABRState.isSwitching = false;
           return;
       }
+  }
+  if (typeof describePlaybackUrlForLog === 'function') {
+      console.log(`[Switch] target URL: ${describePlaybackUrlForLog(url)}`);
   }
 
   const targetAudioOnly = targetAudioOnlyByName || isAudioOnlyStream(streamKey, url);

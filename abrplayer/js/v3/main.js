@@ -1014,6 +1014,9 @@ async function startLevelStream(level) {
     return;
   }
   autoSelectActive = false;
+  if (typeof describePlaybackUrlForLog === 'function') {
+    console.log(`[Init] target URL: ${describePlaybackUrlForLog(url)}`);
+  }
   ABRState.currentStream = streamName;
   syncStreamSelectValue(streamName);
   syncViewSelectValue(viewNameFromStream(streamName));
