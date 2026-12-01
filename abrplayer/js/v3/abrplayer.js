@@ -1,6 +1,6 @@
 const CONFIG = {
   DEBUG: true,
-  SCRIPT_VERSION: 'v1.0.22',
+  SCRIPT_VERSION: 'v1.0.23',
   ABR_SWITCH_COOLDOWN_MS: 50000,
   MONITOR_INTERVAL_MS: 2000,
   UPGRADE_PROBE_INTERVAL_MS: 12000,
@@ -41,10 +41,14 @@ const CONFIG = {
 
 // Thresholds are keyed by the rung currently playing: `bottom` is the bandwidth
 // required to leave audio-only, `economic` the bandwidth required to leave
-// 360p, and so on. They are intentionally well above the downgrade threshold of
-// the same rung so a link that just dropped cannot immediately climb back.
+// 360p, and so on. Each is a margin above the rung's nominal bitrate (see
+// STREAM_PROFILE_TEMPLATE) and well above that rung's downgrade threshold, so a
+// link that just dropped cannot immediately climb back.
 const UPGRADE_THRESHOLDS_KBPS = {
-  bottom: 1000,
+  // 360p streams at ~400 kbps nominal, so 700 kbps is enough headroom while
+  // still refusing a 3G-sized link (~200 kbps). A flat 1000 kbps kept Slow 4G
+  // (~780 kbps) pinned on audio-only forever.
+  bottom: 700,
   economic: 1200,
   standard: 2500,
   high: 3500
@@ -412,6 +416,22 @@ function markUpgradeFailure(reason) {
 function resetUpgradeFailureState() {
     ABRState.upgradeFailureCount = 0;
     ABRState.upgradeBackoffUntil = 0;
+}
+
+// A rung that just plays without failing is proof the link recovered. In
+// audio-only there is no video rung to hold, so measure stability from the
+// moment we entered it: failures recorded on 3G must not keep upgrades paused
+// for minutes after the link has already moved to 4G.
+function maybeResetUpgradeFailure(now) {
+    if (ABRState.upgradeFailureCount <= 0) return;
+    const currentProfile = getStreamProfile(ABRState.currentStream);
+    const stableSince = getQualityRank(currentProfile) > 0
+        ? ABRState.lastSwitchTime
+        : ABRState.audioOnlySince;
+    if (!stableSince) return;
+    if (now - stableSince >= CONFIG.UPGRADE_FAILURE_RESET_MS) {
+        resetUpgradeFailureState();
+    }
 }
 
 // Leaving audio-only needs both a dwell time and more than one good probe.
@@ -885,12 +905,7 @@ async function maybeProbeAndUpgrade() {
 
     const now = Date.now();
     const currentProfile = STREAM_LADDER[currentIndex];
-    // A rung that just plays without failing is proof the link recovered.
-    if (ABRState.upgradeFailureCount > 0
-        && getQualityRank(currentProfile) > 0
-        && now - ABRState.lastSwitchTime >= CONFIG.UPGRADE_FAILURE_RESET_MS) {
-        resetUpgradeFailureState();
-    }
+    maybeResetUpgradeFailure(now);
     if (now < ABRState.zeroBandwidthBackoffUntil) {
         console.log(`[BW] Skip probe after 0 kbps result until ${new Date(ABRState.zeroBandwidthBackoffUntil).toISOString()}`);
         return;

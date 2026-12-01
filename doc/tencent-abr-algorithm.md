@@ -1,6 +1,6 @@
 # Tencent 线路 ABR 切换算法（当前实现）
 
-> 适用代码：`abrplayer/js/v3/abrplayer.js`（`SCRIPT_VERSION = v1.0.22`）、
+> 适用代码：`abrplayer/js/v3/abrplayer.js`（`SCRIPT_VERSION = v1.0.23`）、
 > `abrplayer/js/v3/main.js` 的起播/选档部分，对应提交 `9e99a59`。
 >
 > 本文以代码为准。改动阈值、确认次数或决策顺序后，请同步更新本文和
@@ -33,7 +33,7 @@
 
 ### 2.1 逻辑档位
 
-`STREAM_PROFILE_TEMPLATE`（`abrplayer.js:68`）定义五个逻辑档，
+`STREAM_PROFILE_TEMPLATE`（`abrplayer.js:72`）定义五个逻辑档，
 `QUALITY_ORDER = ['bottom', 'economic', 'standard', 'high', 'original']`。
 
 | rank | key | 流名（`{base}`=`demo1-fwh` 为例） | 标称码率 | 画质 |
@@ -110,7 +110,7 @@
 
 ```js
 const UPGRADE_THRESHOLDS_KBPS = {   // 当前档 → 下一档 需要达到
-  bottom: 1000,     // audio-only 是兜底档：只有链路能稳定跑 360p 才升
+  bottom: 700,      // 360p 标称 400 kbps；700 留约 1.75 倍余量
   economic: 1200,
   standard: 2500,
   high: 3500
@@ -161,7 +161,7 @@ const DOWNGRADE_THRESHOLDS_KBPS = { // 当前档 低于该值才考虑降档
 ### 4.1 起播档位记忆
 
 相关函数：`savedAbrStartQuality()` / `rememberAbrPlaybackQuality()`
-（`abrplayer.js:216-228`）。
+（`abrplayer.js:220-232`）。
 
 - cookie：`phil_abr_restart_quality`，有效期 30 天。
 - 只有 ABR 自己的切流（`safeSwitchToStream()`）会写入，且只写
@@ -196,7 +196,7 @@ const DOWNGRADE_THRESHOLDS_KBPS = { // 当前档 低于该值才考虑降档
 
 ### 5.1 监控循环
 
-`startMonitorLoop()`（`abrplayer.js:1340`）每 2 s 执行一次：
+`startMonitorLoop()`（`abrplayer.js:1355`）每 2 s 执行一次：
 
 ```text
 if (!tcplayer || !autoSelectActive || !currentStream) return
@@ -205,12 +205,13 @@ if (!audioOnly && checkCooldown()) { resetAbrCounters(); return }
 await maybeProbeAndUpgrade()
 ```
 
-### 5.2 `maybeProbeAndUpgrade()`（`abrplayer.js:873`）
+### 5.2 `maybeProbeAndUpgrade()`（`abrplayer.js:893`）
 
 ```text
 if (!autoSelectActive || isSwitching || probeInFlight) return
 if (!playbackHealthyForUpgrade()) return          // 见 5.4
 if (currentIndex < 0) return
+maybeResetUpgradeFailure(now)                      // 稳定 60 s 后清零失败退避（见 7.2）
 if (now < zeroBandwidthBackoffUntil) return       // 当前永不成立
 if (audioOnly && now < upgradeBackoffUntil) return    // audio 档无更低的档，退避期内不探针
 if (audioOnly && now - audioOnlySince < 15000) return // 刚从视频掉下来的 dwell
@@ -249,11 +250,11 @@ cache     = 'no-store'
 3. 120 KB 在 500 kbps 链路上理论就要 1.9 s，加 RTT 后读数上限约 350–420 kbps；
 4. 只测一次，没有重复/取中位数。
 
-`probeAvailableBandwidth()`（`abrplayer.js:711`）成功时更新
+`probeAvailableBandwidth()`（`abrplayer.js:731`）成功时更新
 `probedBandwidthKbps`、`lastProbeTime`；失败时也会更新 `lastProbeTime`，
 因此下一次尝试仍在 12 s 后（所谓 0 kbps 退避当前未启用）。
 
-### 5.4 健康门 `playbackHealthyForUpgrade()`（`abrplayer.js:865`）
+### 5.4 健康门 `playbackHealthyForUpgrade()`（`abrplayer.js:885`）
 
 返回 `false`（即**本次不跑探针**）的条件：
 
@@ -268,7 +269,7 @@ audio-only 会跳过卡顿/错误两条检查，因此从 audio 恢复视频比�
 
 ### 6.1 触发条件
 
-`maybeDowngradeByBandwidth()`（`abrplayer.js:672`）：
+`maybeDowngradeByBandwidth()`（`abrplayer.js:692`）：
 
 - 当前档是 `bottom` → 不降；
 - 当前档阈值 `DOWNGRADE_THRESHOLDS_KBPS[currentKey]` 存在且 `kbps < 阈值`；
@@ -276,8 +277,8 @@ audio-only 会跳过卡顿/错误两条检查，因此从 audio 恢复视频比�
 
 ### 6.2 目标选择（跳一档；720p 只降一档）
 
-`selectDowngradeStreamForCurrent()`（`abrplayer.js:377`）→
-`getDowngradeTargetStreamName()`（`abrplayer.js:244`）：
+`selectDowngradeStreamForCurrent()`（`abrplayer.js:381`）→
+`getDowngradeTargetStreamName()`（`abrplayer.js:248`）：
 
 | 当前档 | 降级目标 | 跨度 |
 | --- | --- | --- |
@@ -317,7 +318,7 @@ confirmCount = (gap >= 2) ? 1 : 3
 [ABR] DOWNGRADE triggered! Reason: ... demo1-fwh_standard -> demo1-fwh_economic
 ```
 
-### 6.4 执行 `performDowngrade()`（`abrplayer.js:965`）
+### 6.4 执行 `performDowngrade()`（`abrplayer.js:980`）
 
 ```text
 if (!autoSelectActive) return
@@ -354,7 +355,7 @@ else target = getDowngradeTargetStreamName(currentIndex)                        
 
 ## 7. 升档
 
-`performUpgrade()`（`abrplayer.js:1019`），由 `maybeProbeAndUpgrade()` 在降档判定
+`performUpgrade()`（`abrplayer.js:1034`），由 `maybeProbeAndUpgrade()` 在降档判定
 返回 false 后调用。
 
 条件：
@@ -372,23 +373,27 @@ else target = getDowngradeTargetStreamName(currentIndex)                        
 
 | 当前 | 需要 | 目标 |
 | --- | --- | --- |
-| bottom（audio） | ≥ 1000 | economic（360p） |
+| bottom（audio） | ≥ 700 | economic（360p） |
 | economic（360p） | ≥ 1200 | standard（720p） |
 | standard（720p） | ≥ 2500 | high（1080p） |
 | high（1080p） | ≥ 3500 | original（1440p） |
 
-底部阈值（300 → 1000）是这次修复的重点：探针读数是**残余带宽**，300 kbps 时
-360p 实际建不起来，`-2004` 会立刻把播放打回 audio，形成
-`audio → 360p → -2004 → audio` 的死循环（§7.2 的退避是第二道保险）。
+底部阈值是这次修复的重点。360p 的标称码率是 400 kbps（§2.1），所以
+audio → 360p 用 **700 kbps**（约 1.75 倍余量）：
+
+- v1.0.21 的 300 kbps 太低，弱链路也会被拉回 360p，配合 `-2004` 形成抖动；
+- v1.0.22 的 1000 kbps 又太高：Slow 4G 实测约 780 kbps，会永远停在 audio-only；
+- 700 kbps 让 Slow 4G 能回到 360p，3G（约 200 kbps）仍被挡住；§7.2 的失败退避
+  负责兜住“能升但建不起来”的情况。
 
 日志：
 
 ```text
 [ABR] Upgrade probe good x1/1: 3338.2 >= 2500 kbps
 [ABR] UPGRADE triggered! Reason: probe bandwidth stable: 3338.2 >= 2500 kbps. ..._standard -> ..._high
-[ABR] Upgrade probe good x2/2: 1400 >= 1000 kbps            // 从 audio-only 升档需要 2 个样本
-[ABR] Upgrade probe not enough: 786.3 < 1000 kbps           // 不足时
-[ABR] Upgrade paused until ...2026-... after 1 failure(s).  // 退避期内
+[ABR] Upgrade probe good x2/2: 786.3 >= 700 kbps             // 从 audio-only 升档需要 2 个样本
+[ABR] Upgrade probe not enough: 220.4 < 700 kbps             // 不足时
+[ABR] Upgrade paused until ...2026-... after 1 failure(s).   // 退避期内
 ```
 
 ### 7.1 audio-only 的升档门
@@ -416,6 +421,9 @@ else target = getDowngradeTargetStreamName(currentIndex)                        
 
 - 退避只挡升档；探针和降档照常工作；
 - 视频档稳定播放 ≥ 60 s 后，失败计数清零（`UPGRADE_FAILURE_RESET_MS`）；
+- **audio-only 稳定播放 ≥ 60 s 也会清零**（从 `audioOnlySince` 起算）：audio 档没有
+  视频可播，不能靠“视频档健康”证明链路恢复；否则 3G 阶段记录的失败会让切到
+  Slow 4G 后的升档被禁到 10 分钟（`maybeResetUpgradeFailure()`）；
 - 手动选择档位时也会清零。
 
 这条规则针对的是网络在档位边界反复抖动：一次升级失败后不再立刻重试，
@@ -425,7 +433,7 @@ else target = getDowngradeTargetStreamName(currentIndex)                        
 
 ### 8.1 卡顿
 
-`attachPlayer()` 注册 TCPlayer `debug` 事件（`abrplayer.js:1196`）：
+`attachPlayer()` 注册 TCPlayer `debug` 事件（`abrplayer.js:1211`）：
 
 - `code 1009` 记录开始时间，`code 1010` 计算缓冲时长；
 - `> STALL_THRESHOLD_MS (5000)`：
@@ -440,7 +448,7 @@ else target = getDowngradeTargetStreamName(currentIndex)                        
 
 `isFatalPlayerError()`：`[14, 1001, 1002, -2001, -2004, -2005]`。
 
-处理顺序（`error` 事件，`abrplayer.js:1280`）：
+处理顺序（`error` 事件，`abrplayer.js:1295`）：
 
 1. 记录 `lastErrorTime` / `lastErrorCode`；
 2. 若当前是 audio-only：
@@ -458,7 +466,7 @@ else target = getDowngradeTargetStreamName(currentIndex)                        
 ### 8.3 audio-only 重连
 
 audio-only 是最后一档，播放器若在 audio-only 上致命错误（如 `-2004`），不会
-再降档，所以错误处理会调用 `scheduleAudioOnlyReconnect()`（`abrplayer.js:650`）
+再降档，所以错误处理会调用 `scheduleAudioOnlyReconnect()`（`abrplayer.js:670`）
 安排 8 s 后重连，最多 2 次：
 
 ```text
@@ -486,7 +494,7 @@ audio-only 是最后一档，播放器若在 audio-only 上致命错误（如 `-
 
 ### 8.5 切流起播看门狗
 
-`armSwitchWatchdog()`（`abrplayer.js:622`）只对 ABR 自己的切流
+`armSwitchWatchdog()`（`abrplayer.js:642`）只对 ABR 自己的切流
 （`upgrade` / `downgrade` / `legacy_fallback` / `hevc_fallback` / `audio_retry`）生效，
 手动切台不设看门狗。
 
@@ -540,7 +548,7 @@ audio-only 是最后一档，播放器若在 audio-only 上致命错误（如 `-
 
 | 当前 | 需要 | 目标 |
 | --- | --- | --- |
-| bottom（audio） | ≥ 1000 | economic（360p） |
+| bottom（audio） | ≥ 700 | economic（360p） |
 | economic（360p） | ≥ 1200 | standard（720p） |
 | standard（720p） | ≥ 2500 | high（1080p） |
 | high（1080p） | ≥ 3500 | original（1440p） |
@@ -679,7 +687,7 @@ v1.0.22 起由 §8.5 的 15 s 看门狗兜底：视频档再降一档，audio �
 
 | 文档 | 状态 |
 | --- | --- |
-| 本文 | 当前实现（v1.0.22：降档跳一档、audio-only 起播门槛、升档失败退避、切流看门狗） |
+| 本文 | 当前实现（v1.0.23：降档跳一档、audio-only 起播门槛 700 kbps、升档失败退避、切流看门狗） |
 | `abrplayer/abrplayer-readme.md`「ABR 阈值」 | 阈值摘要，与本文一致；细节以本文为准 |
 | `doc/abrplayer-test-submission.md` §4/§6.3 | **已过时**：缺 `high`/`original` 阈值、缺严重降级 1 样本、缺 audio 跳过冷却 |
 | `abrplayer/README.md` | **已作废**：描述 EWMA/滑动窗口/被动码率/30 s 冷却/五档含 HEVC，与当前代码不符 |
@@ -690,6 +698,7 @@ v1.0.22 起由 §8.5 的 15 s 看门狗兜底：视频档再降一档，audio �
 
 | 提交 | 变更 |
 | --- | --- |
+| `v1.0.23` | 修复 Slow 4G 无法升档：audio→360p 门槛 1000→700 kbps；audio-only 稳定 60 s 后清零升档失败退避（`maybeResetUpgradeFailure`） |
 | `v1.0.22` | 修复 Fast 4G→Slow 4G 抖动：audio 升档门槛 300→1000、dwell 15 s + 双样本；升档失败递增退避（90/180/600 s）；致命错误优先回滚；ABR 切流 15 s 未起播自动再降一档 |
 | `v1.0.21` | audio-only 致命错误后安排重连（2 次）；播放器事件校验实例，丢弃切换瞬间的旧播放器事件 |
 | `v1.0.20` | 降档改为固定落点（1440p→720p、1080p→360p、720p→360p、360p→audio），探针只决定是否降档 |
@@ -703,23 +712,24 @@ v1.0.22 起由 §8.5 的 15 s 看门狗兜底：视频档再降一档，audio �
 
 | 函数 | 行 | 作用 |
 | --- | --- | --- |
-| `selectBestStreamByBitrate` | 361 | 带宽 → 档位（降档已不再使用） |
-| `selectDowngradeStreamForCurrent` | 377 | 判断是否降档并取落点 |
-| `getDowngradeTargetStreamName` | 244 | 降档固定落点（720p 只降一档） |
-| `markUpgradeFailure` | 403 | 升档失败退避（90/180/600 s） |
-| `audioOnlyUpgradeAllowed` | 418 | audio-only 升档 dwell |
-| `armSwitchWatchdog` | 622 | 切流 15 s 未起播兜底 |
-| `scheduleAudioOnlyReconnect` | 650 | audio-only 失败后的 8 s 重连 |
-| `maybeDowngradeByBandwidth` | 672 | 低带宽确认计数与触发 |
-| `probeAvailableBandwidth` | 711 | 执行探针并记录结果 |
-| `playbackHealthyForUpgrade` | 865 | 探针/升档健康门 |
-| `maybeProbeAndUpgrade` | 873 | 每个 tick 的完整决策 |
-| `performDowngrade` | 965 | 降档执行（卡顿/探针/强制） |
-| `performUpgrade` | 1019 | 升档执行 |
-| `attachPlayer` | 1102 | 建播放器、注册事件、重启监控 |
-| `startMonitorLoop` | 1340 | 2 s 监控循环 |
-| `safeSwitchToStream` | 1363 | 取地址并真正切流 |
-| `rememberAbrPlaybackQuality` / `savedAbrStartQuality` | 216 / 224 | 起播档位记忆 |
+| `selectBestStreamByBitrate` | 365 | 带宽 → 档位（降档已不再使用） |
+| `selectDowngradeStreamForCurrent` | 381 | 判断是否降档并取落点 |
+| `getDowngradeTargetStreamName` | 248 | 降档固定落点（720p 只降一档） |
+| `markUpgradeFailure` | 407 | 升档失败退避（90/180/600 s） |
+| `maybeResetUpgradeFailure` | 425 | 视频/音频档稳定 60 s 后清零失败退避 |
+| `audioOnlyUpgradeAllowed` | 438 | audio-only 升档 dwell |
+| `armSwitchWatchdog` | 642 | 切流 15 s 未起播兜底 |
+| `scheduleAudioOnlyReconnect` | 670 | audio-only 失败后的 8 s 重连 |
+| `maybeDowngradeByBandwidth` | 692 | 低带宽确认计数与触发 |
+| `probeAvailableBandwidth` | 731 | 执行探针并记录结果 |
+| `playbackHealthyForUpgrade` | 885 | 探针/升档健康门 |
+| `maybeProbeAndUpgrade` | 893 | 每个 tick 的完整决策 |
+| `performDowngrade` | 980 | 降档执行（卡顿/探针/强制） |
+| `performUpgrade` | 1034 | 升档执行 |
+| `attachPlayer` | 1117 | 建播放器、注册事件、重启监控 |
+| `startMonitorLoop` | 1355 | 2 s 监控循环 |
+| `safeSwitchToStream` | 1378 | 取地址并真正切流 |
+| `rememberAbrPlaybackQuality` / `savedAbrStartQuality` | 220 / 228 | 起播档位记忆 |
 | `probeBandwidth`（`utils.js`） | 373 | HTTP 测速实现 |
 | `startSiteAbr`（`main.js`） | 1095 | 起播入口 |
 | `pickInitialAutoStream`（`main.js`） | 908 | 起播档位选择 |

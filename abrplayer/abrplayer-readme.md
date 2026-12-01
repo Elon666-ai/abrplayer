@@ -258,7 +258,7 @@ GET /api/play/txUrl?stream=demo1-fwh_standard_hevc
 
 ```javascript
 const CONFIG = {
-  SCRIPT_VERSION: 'v1.0.22',
+  SCRIPT_VERSION: 'v1.0.23',
   ABR_SWITCH_COOLDOWN_MS: 50000,
   MONITOR_INTERVAL_MS: 2000,
   UPGRADE_PROBE_INTERVAL_MS: 12000,
@@ -282,7 +282,7 @@ const CONFIG = {
 
 ```javascript
 const UPGRADE_THRESHOLDS_KBPS = {
-  bottom: 1000,
+  bottom: 700,
   economic: 1200,
   standard: 2500,
   high: 3500
@@ -299,7 +299,12 @@ const DOWNGRADE_THRESHOLDS_KBPS = {
 
 升级确认次数为 1；从 audio-only 升回视频更保守：至少停留 15 s，且需要 2 个
 连续好样本。升档失败（切流 15 s 未起播、致命错误、观察期内回滚）后暂停自动
-升档 90 s / 180 s / 600 s（按连续失败次数递增），视频档稳定播放 60 s 后清零。
+升档 90 s / 180 s / 600 s（按连续失败次数递增）；视频档或 audio-only 稳定播放
+60 s 后清零，避免 3G 阶段的失败在切到 4G 后继续禁升。
+
+audio → 360p 的阈值是 700 kbps（360p 标称 400 kbps，约 1.75 倍余量）：既能挡住
+3G（约 200 kbps），又能让 Slow 4G（实测约 780 kbps）回到 360p。阈值过高会让
+Slow 4G 永远停在 audio-only。
 
 降级落点固定：1440p → 720p、1080p → 360p 跳一档；
 720p → 360p 只降一档（视频档不直接跳 audio）；360p → audio 再降一档。
