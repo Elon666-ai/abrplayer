@@ -1,6 +1,6 @@
 const CONFIG = {
   DEBUG: true,
-  SCRIPT_VERSION: 'v1.0.26',
+  SCRIPT_VERSION: 'v1.0.27',
   ABR_SWITCH_COOLDOWN_MS: 50000,
   MONITOR_INTERVAL_MS: 2000,
   UPGRADE_PROBE_INTERVAL_MS: 12000,
@@ -38,6 +38,12 @@ const CONFIG = {
   // autoplay, stalled decoder). Resume it and wait this long before blaming the
   // rung.
   SWITCH_PLAY_RETRY_GRACE_MS: 10000,
+  // A switch gets an undisturbed start, the way a manual quality pick does: the
+  // bandwidth probe is an HTTP burst on the same link the new WebRTC connection
+  // is handshaking on, and a freshly joined 720p subscriber is the most fragile
+  // thing on that link. No ABR sampling at all for this long after a switch
+  // begins, and again after it starts painting.
+  SWITCH_PROBE_QUIET_MS: 8000,
   HEVC_BACKOFF_MS: 300000,
   NETWORK_ERROR_GRACE_MS: 60000,
   BITRATE_DOWN_FACTOR: 0.6,
@@ -171,6 +177,10 @@ const ABRState = {
   consecutiveProbeLowTarget: null,
   consecutiveHighCount: 0,
   lastProbeTime: 0,
+  // A switch must not be measured while it is still settling; see
+  // SWITCH_PROBE_QUIET_MS.
+  probeQuietUntil: 0,
+  lastProbeQuietLogTime: 0,
   lastBandwidthLogTime: 0,
   lastAbrProbeLogTime: 0,
   lastNetworkIssueLogTime: 0,
@@ -187,7 +197,8 @@ const ABRState = {
   audioOnlySince: 0,
   lastSwitchType: null,
   // Stall bookkeeping for the switch that is currently in flight: the first
-  // stall on a rung may reconnect it once, the second steps down.
+  // stall on a rung may reconnect it once, the second leaves it to the player
+  // (manual behaviour) instead of walking the ladder further down.
   switchStallTarget: null,
   switchStallCount: 0,
   hevcBackoffUntil: 0
@@ -370,6 +381,24 @@ function checkCooldown() {
     return false;
 }
 
+// A switch must be allowed to settle exactly like a manual quality pick: the
+// ABR keeps its hands off the link while the new player handshakes, otherwise
+// its own probe competes with the connection it is trying to measure.
+function pauseAbrBandwidthProbe(reason, durationMs) {
+    const ms = Math.max(0, Number(durationMs) || CONFIG.SWITCH_PROBE_QUIET_MS);
+    const until = Date.now() + ms;
+    if (until > ABRState.probeQuietUntil) ABRState.probeQuietUntil = until;
+    const now = Date.now();
+    if (now - ABRState.lastProbeQuietLogTime >= CONFIG.ABR_PROBE_LOG_INTERVAL_MS) {
+        ABRState.lastProbeQuietLogTime = now;
+        console.log(`[BW] Bandwidth probe paused for ${Math.round(ms / 1000)}s (${reason}).`);
+    }
+}
+
+function abrProbePaused(now = Date.now()) {
+    return now < ABRState.probeQuietUntil;
+}
+
 function selectBestStreamBelow(kbps) {
     return selectBestStreamByBitrate(kbps);
 }
@@ -456,7 +485,9 @@ function clearUpgradeProbeState() {
     ABRState.consecutiveHighCount = 0;
     ABRState.consecutiveProbeLowCount = 0;
     ABRState.consecutiveProbeLowTarget = null;
-    ABRState.probedBandwidthKbps = 0;
+    // Keep probedBandwidthKbps: the first sample after a switch is compared
+    // with it by the sudden-drop guard, and the probe is paused across the
+    // switch anyway, so the previous value is still the best baseline.
 }
 
 function resetAbrCounters() {
@@ -764,24 +795,27 @@ function armSwitchWatchdog(player, switchType, delayMs) {
         ABRState.switchStallCount = 0;
         ABRState.switchStallTarget = null;
         const currentIndex = getCurrentStreamIndex();
-        if (currentIndex < 0) return;
+        if (currentIndex < 0) {
+            ABRState.isSwitching = false;
+            return;
+        }
         const reason = `switch to ${target} (${switchType}) did not start within ${timeoutMs} ms`;
-        let downTarget = null;
-        if (switchType === 'upgrade') {
-            // Return to the rung that was playing before the upgrade instead of
-            // jumping to the fixed landing point: this was a failed switch, not
-            // a broken level.
+        if (switchType === 'upgrade' && ABRState.lastUpgradeFromStream) {
+            // A failed climb goes back to the rung that was playing: this was a
+            // bad upgrade, not a dead level, so the ladder must not walk on down.
             markUpgradeFailure(reason);
-            downTarget = ABRState.lastUpgradeFromStream;
+            console.warn(`[ABR] Stalled upgrade abandoned. ${target} -> ${ABRState.lastUpgradeFromStream}`);
+            ABRState.isSwitching = true;
+            safeSwitchToStream(ABRState.lastUpgradeFromStream, 'downgrade');
+            return;
         }
-        if (!downTarget) {
-            downTarget = getDowngradeTargetStreamName(currentIndex)
-                || getPreviousQualityStreamName(currentIndex)
-                || CONFIG.DEFAULT_FALLBACK_STREAM;
-        }
-        console.warn(`[ABR] Stalled switch abandoned. ${target} -> ${downTarget}`);
-        ABRState.isSwitching = true;
-        safeSwitchToStream(downTarget, 'downgrade');
+        // Manual behaviour for every other stall: the same rung has already been
+        // rebuilt once and still has not painted, so the ABR stops touching the
+        // ladder and leaves the outcome to the player's own error/result timer.
+        // Stepping down here used to walk 720p -> 360p -> audio on a link that
+        // was merely slow to start.
+        console.warn(`[ABR] Switch to ${target} is not starting; leaving the rung as it is.`);
+        ABRState.isSwitching = false;
     }, timeoutMs);
 }
 
@@ -1034,17 +1068,30 @@ async function maybeProbeAndUpgrade() {
     const now = Date.now();
     const currentProfile = STREAM_LADDER[currentIndex];
     maybeResetUpgradeFailure(now);
+    // A switch is left alone for SWITCH_PROBE_QUIET_MS, exactly like a manual
+    // quality pick: measuring the link while the new player handshakes only
+    // steals bandwidth from the connection that is still starting.
+    if (abrProbePaused(now)) {
+        logAbrProbeProgress(`[BW] Probe paused after a switch; ${Math.ceil((ABRState.probeQuietUntil - now) / 1000)}s left.`);
+        return;
+    }
     if (now < ABRState.zeroBandwidthBackoffUntil) {
         console.log(`[BW] Skip probe after 0 kbps result until ${new Date(ABRState.zeroBandwidthBackoffUntil).toISOString()}`);
         return;
     }
+    const audioOnly = isAudioOnlyStream(ABRState.currentStream, currentWebrtcUrl);
     // Nothing to downgrade below audio-only, so keep the link quiet while the
     // upgrade dwell or the failure backoff is still running.
-    if (isAudioOnlyStream(ABRState.currentStream, currentWebrtcUrl)) {
+    if (audioOnly) {
         if (now < ABRState.upgradeBackoffUntil) return;
         if (!audioOnlyUpgradeAllowed(now)) return;
     }
     if (now - ABRState.lastProbeTime < CONFIG.UPGRADE_PROBE_INTERVAL_MS) return;
+    // Do not even start a probe whose result the cooldown would throw away.
+    if (!audioOnly && checkCooldown()) {
+        resetAbrCounters();
+        return;
+    }
 
     let kbps = null;
     const previousKbps = ABRState.probedBandwidthKbps;
@@ -1056,7 +1103,6 @@ async function maybeProbeAndUpgrade() {
     }
     if (kbps === null || kbps <= 0) return;
 
-    const audioOnly = isAudioOnlyStream(ABRState.currentStream, currentWebrtcUrl);
     if (!audioOnly && checkCooldown()) {
         resetAbrCounters();
         return;
@@ -1310,6 +1356,9 @@ function attachPlayer(options) {
   if (typeof armPlayResultTimer === 'function') armPlayResultTimer();
   const player = tcplayer;
   armSwitchWatchdog(player);
+  // A freshly attached player (initial start or an ABR switch) owns the link
+  // for the next few seconds; keep the bandwidth probe out of it.
+  pauseAbrBandwidthProbe(`player attached for ${ABRState.currentStream || 'start'}`);
   applyPlayerAudioSettings();
   try {
       player.ready(function() {
@@ -1389,6 +1438,9 @@ function attachPlayer(options) {
         } else if (evt === 'playing') {
           clearSwitchWatchdog();
           resetSwitchStallState(null);
+          // Playback started: give the new stream an undisturbed window before
+          // the ABR measures the link again.
+          pauseAbrBandwidthProbe(`playback of ${ABRState.currentStream || 'stream'} started`);
           const runtimeAudioOnly = audioOnly || localAudioOnlyMode || isAudioOnlyStream(ABRState.currentStream, currentWebrtcUrl);
           if (!runtimeAudioOnly) {
             // Fixed canvas: fwh = 1280x720, fwv = 720x1280 (see getCanvasProfile).
@@ -1451,6 +1503,9 @@ function attachPlayer(options) {
             logFn(`[Player Error] CODE:${errCode}`);
             ABRState.lastErrorTime = Date.now();
             ABRState.lastErrorCode = errCode;
+            // Whatever comes next (retry, fallback, downgrade), it needs the
+            // link quiet: no ABR probe while the player is being rebuilt.
+            pauseAbrBandwidthProbe(`player error ${errCode}`);
             
             if (isFatalPlayerError(errCode)) {
                 if (audioOnlyError) {
@@ -1529,6 +1584,8 @@ function startMonitorLoop() {
 async function safeSwitchToStream(streamKey, switchType = 'manual') {
   const targetAudioOnlyByName = isAudioOnlyStream(streamKey, '');
   const playbackStreamKey = targetAudioOnlyByName ? getAudioOnlyPlaybackStreamName(streamKey) : streamKey;
+  // The ABR must not sample the link while this switch is settling.
+  pauseAbrBandwidthProbe(`switch to ${streamKey}`);
 
   // Resolve through the level API first so per-level address overrides apply.
   let level = getQualityKey(getStreamProfile(streamKey));
