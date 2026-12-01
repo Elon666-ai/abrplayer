@@ -258,7 +258,7 @@ GET /api/play/txUrl?stream=demo1-fwh_standard_hevc
 
 ```javascript
 const CONFIG = {
-  SCRIPT_VERSION: 'v1.0.25',
+  SCRIPT_VERSION: 'v1.0.26',
   ABR_SWITCH_COOLDOWN_MS: 50000,
   MONITOR_INTERVAL_MS: 2000,
   UPGRADE_PROBE_INTERVAL_MS: 12000,
@@ -274,6 +274,7 @@ const CONFIG = {
   UPGRADE_FAILURE_BACKOFF_MS: [90000, 180000, 600000],
   UPGRADE_FAILURE_RESET_MS: 60000,
   SWITCH_START_TIMEOUT_MS: 15000,
+  SWITCH_PLAY_RETRY_GRACE_MS: 10000,
   HEVC_BACKOFF_MS: 300000,
   NETWORK_ERROR_GRACE_MS: 60000,
   BITRATE_DOWN_FACTOR: 0.6,
@@ -299,7 +300,7 @@ const DOWNGRADE_THRESHOLDS_KBPS = {
 ```
 
 升级确认次数为 1；从 audio-only 升回视频更保守：至少停留 15 s，且需要 2 个
-连续好样本。升档失败（切流 15 s 未起播、致命错误、观察期内回滚）后暂停自动
+连续好样本。升档失败（切流连续两个观察窗未起播、致命错误、观察期内回滚）后暂停自动
 升档 90 s / 180 s / 600 s（按连续失败次数递增）；视频档或 audio-only 稳定播放
 60 s 后清零，避免 3G 阶段的失败在切到 4G 后继续禁升。
 
@@ -323,9 +324,12 @@ audio → 360p 的门槛仍是 1000 kbps。之前 Slow 4G（真实约 1.2 Mbps�
 否则按 1440p→720p、1080p→360p、720p→360p 下降，只有 360p 才会落到 audio-only，
 不会再从 1080p/1440p 直接跳到 audio。
 
-切流超时：ABR 自己的切流若 15 s 内没有收到 `playing`，会按固定落点再降一档
-（720p → 360p、360p → audio），不必等 embed 的 20 s 播放超时；audio 切流
-超时则转为 8 s 重连（最多 2 次）。
+切流超时（v1.0.26）：ABR 自己的切流若 15 s 内没有收到 `playing`，看门狗先判断是否
+还有进展——仍有元数据/缓冲/媒体数据时延长一个观察窗（慢连接不换档）；完全无进展
+时先按同一档位重新建连（等同手动切档）；同一档位连续两个窗口都没起播，才按固定
+落点降一档（720p → 360p、360p → audio）。连接已出媒体但没起播时先补一次 `play()`
+再等 10 s。这样弱网下一次接近 10 s 甚至更久的合法建连不会被误判为坏档，也就不会
+出现 720p → 360p → audio 的连环下跳；audio 切流超时则转为 8 s 重连（最多 2 次）。
 
 起播档位：auto 模式优先按上次 ABR 实际播放的档位起播（保存在 30 天有效的
 `phil_abr_restart_quality` cookie，只记录 `economic` / `standard` / `high`）。

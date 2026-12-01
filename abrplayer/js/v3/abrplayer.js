@@ -1,6 +1,6 @@
 const CONFIG = {
   DEBUG: true,
-  SCRIPT_VERSION: 'v1.0.25',
+  SCRIPT_VERSION: 'v1.0.26',
   ABR_SWITCH_COOLDOWN_MS: 50000,
   MONITOR_INTERVAL_MS: 2000,
   UPGRADE_PROBE_INTERVAL_MS: 12000,
@@ -28,9 +28,16 @@ const CONFIG = {
   UPGRADE_FAILURE_BACKOFF_MS: [90000, 180000, 600000],
   // A video rung that stays up this long clears the failure counter.
   UPGRADE_FAILURE_RESET_MS: 60000,
-  // Abort an ABR switch that has not painted in this long instead of waiting
-  // for the 20 s embed timeout with a frozen frame on screen.
+  // A switch that has not painted in this long is treated as stalled. The first
+  // stall reconnects the SAME rung (what a manual switch does); only a second
+  // stall is allowed to step down. Stepping down on the first stall used to
+  // cascade 720p -> 360p -> audio-only on a link that could still play 720p.
   SWITCH_START_TIMEOUT_MS: 15000,
+  // After a stall, if the connection is already delivering media, the player is
+  // not painting because playback did not start (paused element, blocked
+  // autoplay, stalled decoder). Resume it and wait this long before blaming the
+  // rung.
+  SWITCH_PLAY_RETRY_GRACE_MS: 10000,
   HEVC_BACKOFF_MS: 300000,
   NETWORK_ERROR_GRACE_MS: 60000,
   BITRATE_DOWN_FACTOR: 0.6,
@@ -179,6 +186,10 @@ const ABRState = {
   upgradeFailureCount: 0,
   audioOnlySince: 0,
   lastSwitchType: null,
+  // Stall bookkeeping for the switch that is currently in flight: the first
+  // stall on a rung may reconnect it once, the second steps down.
+  switchStallTarget: null,
+  switchStallCount: 0,
   hevcBackoffUntil: 0
 };
 
@@ -631,6 +642,56 @@ function clearAudioOnlyReconnectTimer() {
     }
 }
 
+// Evidence that the new player's WebRTC connection is alive: stats arrived for
+// this instance, or the element already holds a decoded frame. A switch that is
+// alive but not painting must not be "fixed" by changing rungs.
+function playerHasMedia(player) {
+    if (!player) return false;
+    if (player.__abrMediaSeen) return true;
+    try {
+        if (typeof player.readyState === 'function' && player.readyState() >= 2) return true;
+        if (typeof player.videoWidth === 'function' && player.videoWidth() > 0) return true;
+    } catch (e) {}
+    return false;
+}
+
+// A handshake that is still progressing is slow, not dead. Metadata or buffered
+// data means bytes are flowing, so the switch deserves more time before it is
+// blamed. This is what tells a 20 s weak-link attach apart from a dead one.
+function playerHasProgress(player) {
+    if (!player) return false;
+    if (playerHasMedia(player)) return true;
+    try {
+        if (typeof player.readyState === 'function' && player.readyState() >= 1) return true;
+        if (typeof player.buffered === 'function') {
+            const buffered = player.buffered();
+            if (buffered && buffered.length > 0) return true;
+        }
+    } catch (e) {}
+    return false;
+}
+
+// playback was not running even though media arrived: ask the element to play
+// again instead of rebuilding the player.
+function forcePlayerPlayback(player) {
+    try {
+        const playResult = player.play && player.play();
+        if (playResult && typeof playResult.catch === 'function') {
+            playResult.catch(err => {
+                const message = err && err.message ? err.message : String(err || '');
+                console.warn(`[PlayerAudio] play retry rejected: ${message}`);
+            });
+        }
+    } catch (e) {}
+}
+
+function resetSwitchStallState(streamName) {
+    if (streamName !== ABRState.switchStallTarget) {
+        ABRState.switchStallTarget = streamName || null;
+        ABRState.switchStallCount = 0;
+    }
+}
+
 function clearSwitchWatchdog() {
     if (switchWatchdogTimer) {
         clearTimeout(switchWatchdogTimer);
@@ -639,13 +700,23 @@ function clearSwitchWatchdog() {
 }
 
 // An ABR switch that never paints would otherwise sit on the frozen frame until
-// the embed's 20 s play timeout. Bail out to the next rung below sooner.
-function armSwitchWatchdog(player) {
+// the embed's 20 s play timeout. A slow start is not a bad rung, though: while
+// the connection is still progressing the watchdog only extends its deadline,
+// and when it is truly stuck the first stall reconnects the same rung (what a
+// manual switch does). Only a second consecutive stall steps down. The previous
+// behaviour dropped a rung on the first 15 s stall, which walked 720p -> 360p ->
+// audio while the link could still play 720p, and every step reset the embed's
+// result timer so nothing recovered until a TCPlayer error arrived.
+function armSwitchWatchdog(player, switchType, delayMs) {
     clearSwitchWatchdog();
-    const switchType = ABRState.lastSwitchType;
-    ABRState.lastSwitchType = null;
+    if (switchType === undefined) {
+        switchType = ABRState.lastSwitchType;
+        ABRState.lastSwitchType = null;
+    }
     if (!switchType || switchType === 'manual') return;
     if (!autoSelectActive) return;
+    const timeoutMs = delayMs || CONFIG.SWITCH_START_TIMEOUT_MS;
+
     switchWatchdogTimer = setTimeout(function () {
         switchWatchdogTimer = null;
         if (tcplayer !== player || !ABRState.isSwitching || !autoSelectActive) return;
@@ -653,19 +724,65 @@ function armSwitchWatchdog(player) {
             // Audio-only has no lower rung to fall back to: retry the stream
             // instead, and cap the retries in scheduleAudioOnlyReconnect().
             ABRState.isSwitching = false;
-            console.warn(`[ABR] Audio-only switch did not start within ${CONFIG.SWITCH_START_TIMEOUT_MS} ms; scheduling a retry.`);
+            console.warn(`[ABR] Audio-only switch did not start within ${timeoutMs} ms; scheduling a retry.`);
             scheduleAudioOnlyReconnect(`switch to ${ABRState.currentStream} did not start`);
             return;
         }
+
+        const target = ABRState.currentStream;
+        resetSwitchStallState(target);
+        const progressing = playerHasProgress(player);
+
+        if (ABRState.switchStallCount === 0) {
+            ABRState.switchStallCount = 1;
+            if (playerHasMedia(player)) {
+                // Media decoded but playback never started: resume instead of
+                // changing rung. If it still does not paint, the next timeout
+                // steps down.
+                console.warn(`[ABR] Switch to ${target} has media but is not playing; retrying playback.`);
+                forcePlayerPlayback(player);
+                if (typeof armPlayResultTimer === 'function') armPlayResultTimer(timeoutMs + CONFIG.SWITCH_START_TIMEOUT_MS);
+                armSwitchWatchdog(player, switchType, CONFIG.SWITCH_PLAY_RETRY_GRACE_MS);
+                return;
+            }
+            if (progressing) {
+                // Bytes are flowing: this is a slow attach, not a broken rung.
+                // Give it one more full window before touching the ladder.
+                console.warn(`[ABR] Switch to ${target} is still connecting after ${timeoutMs} ms; extending the deadline.`);
+                if (typeof armPlayResultTimer === 'function') armPlayResultTimer(timeoutMs + CONFIG.SWITCH_START_TIMEOUT_MS);
+                armSwitchWatchdog(player, switchType);
+                return;
+            }
+            // No data at all: reconnect the same rung, exactly like a manual
+            // switch, so the ladder does not move for a bad handshake.
+            console.warn(`[ABR] Switch to ${target} did not start within ${timeoutMs} ms; reconnecting the same rung.`);
+            ABRState.isSwitching = true;
+            safeSwitchToStream(target, switchType);
+            return;
+        }
+
+        ABRState.switchStallCount = 0;
+        ABRState.switchStallTarget = null;
         const currentIndex = getCurrentStreamIndex();
         if (currentIndex < 0) return;
-        const reason = `switch to ${ABRState.currentStream} (${switchType}) did not start within ${CONFIG.SWITCH_START_TIMEOUT_MS} ms`;
-        markUpgradeFailure(reason);
-        const target = getDowngradeTargetStreamName(currentIndex) || CONFIG.DEFAULT_FALLBACK_STREAM;
-        console.warn(`[ABR] Stalled switch aborted. ${ABRState.currentStream} -> ${target}`);
+        const reason = `switch to ${target} (${switchType}) did not start within ${timeoutMs} ms`;
+        let downTarget = null;
+        if (switchType === 'upgrade') {
+            // Return to the rung that was playing before the upgrade instead of
+            // jumping to the fixed landing point: this was a failed switch, not
+            // a broken level.
+            markUpgradeFailure(reason);
+            downTarget = ABRState.lastUpgradeFromStream;
+        }
+        if (!downTarget) {
+            downTarget = getDowngradeTargetStreamName(currentIndex)
+                || getPreviousQualityStreamName(currentIndex)
+                || CONFIG.DEFAULT_FALLBACK_STREAM;
+        }
+        console.warn(`[ABR] Stalled switch abandoned. ${target} -> ${downTarget}`);
         ABRState.isSwitching = true;
-        safeSwitchToStream(target, 'downgrade');
-    }, CONFIG.SWITCH_START_TIMEOUT_MS);
+        safeSwitchToStream(downTarget, 'downgrade');
+    }, timeoutMs);
 }
 
 function scheduleAudioOnlyReconnect(reason) {
@@ -1242,6 +1359,15 @@ function attachPlayer(options) {
       const vBitrate = (data.video && data.video.bitrate) ? parseInt(data.video.bitrate / 1000) : 0;
       ABRState.currentReceiveKbps = vBitrate; 
       logAudioStats(data);
+      if (data && data.video) {
+        // Liveness for the switch watchdog: the connection is delivering a
+        // video track, so a missing `playing` event is a playback problem, not
+        // a reason to change rung.
+        const bytes = Number(data.video.bytesReceived) || 0;
+        const frames = Number(data.video.framesReceived) || 0;
+        const bitrate = Number(data.video.bitrate) || 0;
+        if (bytes > 0 || frames > 0 || bitrate > 0) player.__abrMediaSeen = true;
+      }
       if (hasActiveAudioStats(data && data.audio)) {
           ABRState.lastErrorCode = null;
           audioOnlyReconnectAttempts = 0;
@@ -1262,6 +1388,7 @@ function attachPlayer(options) {
           startPlayTime = Date.now();
         } else if (evt === 'playing') {
           clearSwitchWatchdog();
+          resetSwitchStallState(null);
           const runtimeAudioOnly = audioOnly || localAudioOnlyMode || isAudioOnlyStream(ABRState.currentStream, currentWebrtcUrl);
           if (!runtimeAudioOnly) {
             // Fixed canvas: fwh = 1280x720, fwv = 720x1280 (see getCanvasProfile).
@@ -1441,6 +1568,7 @@ async function safeSwitchToStream(streamKey, switchType = 'manual') {
   console.log(`[Switch] Executing switch to: ${streamKey}${sourceSuffix}`);
   ABRState.currentStream = streamKey;
   ABRState.lastSwitchType = switchType;
+  resetSwitchStallState(streamKey);
   if (switchType === 'manual') resetUpgradeFailureState();
   rememberAbrPlaybackQuality(streamKey);
   currentWebrtcUrl = url;
