@@ -1,0 +1,9 @@
+*.md text eol=lf
+*.js text eol=lf
+*.css text eol=lf
+*.html text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.ico binary
+*.jpeg binary
+*.png binary

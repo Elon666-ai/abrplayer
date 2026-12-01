@@ -1,0 +1,371 @@
+<!DOCTYPE html>
+<html>
+  <head>
+    <meta charset="utf-8">
+    <meta http-equiv="X-UA-Compatible" content="IE=Edge,chrome=1">
+    <meta name="viewport" content="width=device-width,initial-scale=1.0,viewport-fit=cover">
+    <title>WebRTC Player(tencent)</title>
+    <link rel="icon" href="./favicon.ico">
+    <link type="text/css" rel="stylesheet" href="./css/materialize.min.css">
+    <link type="text/css" rel="stylesheet" href="./css/main.css?v=1.0.17">
+  </head>
+  <body>
+    <link href="https://fonts.googleapis.com/icon?family=Material+Icons" rel="stylesheet">
+
+    <nav id="sideNav" class="side-nav">
+      <a href="#" id="navAutoPlay" class="side-nav-item active">Auto Play</a>
+      <a href="#" id="navManualPlay" class="side-nav-item">Manual Play</a>
+      <a href="#" id="navApiDoc" class="side-nav-item">API Document</a>
+    </nav>
+
+    <!-- <nav class="blue darken-1">
+      <div class="nav-wrapper container">
+        <div class="brand-logo">
+          <span class="logo"></span><span class="title">TCPlayer</span>
+        </div>
+        <ul class="right">
+          <li><a href="./index_en.html"><span class="icon-language left"></span>English</a></li>
+        </ul>
+      </div>
+    </nav> -->
+    <div class="section container player-page">
+      <div id="timestamp"></div>
+      <div id="recordStatus" class="record-status" style="display:none;">閳?REC 00:00/01:00</div>
+      <div class="card-panel grey lighten-5 z-depth-1 player-card">
+        <div class="row">
+          <!-- <div class="col s12">
+            <span class="new badge hide orange" data-badge-caption="" id="tbsInfo"></span>
+            <span class="new badge hide" data-badge-caption="" id="h264Support"></span>
+            <span class="new badge hide" data-badge-caption="" id="webrtcSupport"></span>
+          </div> -->
+          
+          <div class="selector-row" id="autoSelectorRow">
+            <!-- selectors -->
+            <div class="input-field selector-field selector-field-cdn">
+              <select id="cdn-line-select">
+                <option value="tencent" selected>tencent</option>
+                <option value="ppcdn">ppcdn</option>
+              </select>
+              <label>CDN</label>
+            </div>
+
+            <div class="input-field selector-field selector-field-site">
+              <select id="stream-select">
+                <option value="" selected>loading...</option>
+              </select>
+              <label>Studio</label>
+            </div>
+
+            <div class="input-field selector-field selector-field-view">
+              <select id="view-select">
+                <option value="fwh" selected>fwh</option>
+                <option value="fwv">fwv</option>
+              </select>
+              <label>View</label>
+            </div>
+
+            <div class="input-field selector-field selector-field-quality">
+              <select id="quality-select">
+                <option value="auto" selected>auto</option>
+                <option value="original">Original</option>
+                <option value="high">High</option>
+                <option value="standard">Standard</option>
+                <option value="economic">Economic</option>
+                <option value="bottom">audio</option>
+              </select>
+              <label>Quality</label>
+            </div>
+
+          </div>
+
+          <div class="selector-row" id="manualSelectorRow" style="display:none;">
+            <div class="input-field selector-field selector-field-cdn">
+              <select id="cdn-line-select-manual">
+                <option value="tencent" selected>tencent</option>
+                <option value="ppcdn">ppcdn</option>
+              </select>
+              <label>CDN</label>
+            </div>
+
+            <div class="input-field selector-field manual-path-field">
+              <input id="manual-path" type="text" value="live/demo1-fwh-tst" placeholder="live/demo1-fwh-tst">
+              <label for="manual-path">Stream</label>
+            </div>
+
+            <div class="input-field selector-field selector-field-quality">
+              <select id="manual-quality-select">
+                <option value="auto" selected>auto</option>
+                <option value="original">Original</option>
+                <option value="high">High</option>
+                <option value="standard">Standard</option>
+                <option value="economic">Economic</option>
+                <option value="bottom">audio</option>
+              </select>
+              <label>Quality</label>
+            </div>
+          </div>
+
+
+
+          <div class="input-field col s12 webrtc-field">
+            <input id="webrtc" class="validate" type="text" placeholder="webrtc://">
+          </div>
+
+          <div class="col s12 button-group center-align player-actions">
+            <a id="startPlay" class="waves-effect waves-light btn-small">
+              <i class="material-icons">play_arrow</i>
+            </a>
+            <!-- <a id="pausePlay" class="waves-effect waves-light btn-small red">pause</a> -->
+            <a id="stopPlay" class="waves-effect waves-light btn-small red">stop</a>
+            <!-- <a id="destroyPlayer" class="waves-effect waves-light btn-small red">destroy</a> -->
+            <!-- <a id="pausePlay" class="waves-effect waves-light btn-small light-blue lighten-1">pause</a> -->
+            <!-- <a id="resumePlay" class="waves-effect waves-light btn-small light-blue lighten-1">resume</a> -->
+            <a id="mutePlay" class="waves-effect waves-light btn-small light-blue lighten-1 tooltipped" data-tooltip="Mute / unmute">
+              <i class="material-icons">volume_up</i>
+            </a>
+            <!-- <a id="unmutePlay" class="waves-effect waves-light btn-small light-blue lighten-1">unmute</a> -->
+            <!-- <a id="showControls" class="waves-effect waves-light btn-small light-blue lighten-1">闁哄嫬澧介妵姘跺箳瑜屽▎?/a> -->
+            <!-- <a id="hideControls" class="waves-effect waves-light btn-small light-blue lighten-1">闂傚懏鍔樺Λ宀勫箳瑜屽▎?/a> -->
+            <a id="enterFullScreen" class="waves-effect waves-light btn-small light-blue lighten-1">
+              <i class="material-icons">fullscreen</i>
+            </a>
+            <a id="snapshotPlay" class="waves-effect waves-light btn-small blue lighten-1 tooltipped" data-tooltip="Screenshot & download">
+              <i class="material-icons">photo_camera</i>
+            </a>
+            <a id="recordPlay" class="waves-effect waves-light btn-small red lighten-1 tooltipped" data-tooltip="Record video (see admin for max duration)">
+              <i class="material-icons">fiber_manual_record</i>
+            </a>
+            <a id="showStat" class="waves-effect waves-light btn-small orange lighten-1">stat</a>
+          </div>
+          <!-- <div class="col s12 m8 l8 range">
+            <label for="volume">闂傚﹥濞婇崳鐑樺緞瑜嶉惃?nbsp;<span id="volumeValue">50</span></label>
+            <div class="range-field">
+              <input type="range" id="volume" min="0" max="100" step="1" value="50" />
+            </div>
+          </div> -->
+          
+          <div class="col s12">
+            <div class="video" id="local-video">
+              <video id="tx-player" playsinline webkit-playsinline></video>
+              <div class="stat-info">
+                <i class="close-icon"></i>
+                <ul class="stat">
+                  No data available
+                </ul>
+              </div>
+            </div>
+            <div id="ppcdn-player" hidden></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div id="apiDocPage" class="section container api-doc-page" style="display:none;">
+      <div class="api-doc-header">
+        <span class="download-kicker">DOCUMENTATION</span>
+        <h4>API reference</h4>
+        <p>Two APIs are available: the backend play-URL service and the AbrPlayer frontend.</p>
+      </div>
+      <nav class="api-doc-toc">
+        <a href="#doc-backend">01 Backend API</a>
+        <a href="#doc-abrplayer">02 AbrPlayer API</a>
+      </nav>
+
+      <section id="doc-backend" class="api-doc-section">
+        <div class="api-doc-section-head">
+          <span class="api-doc-index">01</span>
+          <div>
+            <h5>Backend API</h5>
+            <p>Signed playback URLs issued by the AbrPlayer backend.</p>
+          </div>
+        </div>
+
+        <h6>Endpoint</h6>
+        <pre><code>GET https://abrplayer.example.com/api/v1/play-urls?site=demo1&amp;view=fwh</code></pre>
+
+        <h6>Authentication</h6>
+        <p>Send the API key issued by the service provider as <code>X-API-Key</code> or
+          <code>Authorization: Bearer &lt;key&gt;</code>. Requests are rate limited per key
+          (default 60 per minute); exceeding the limit returns <code>429</code> with
+          <code>Retry-After: 60</code>.</p>
+
+        <h6>Query parameters</h6>
+        <div class="api-doc-table-wrap">
+          <table class="api-doc-table">
+            <thead><tr><th>Parameter</th><th>Required</th><th>Values</th></tr></thead>
+            <tbody>
+              <tr><td><code>site</code></td><td>Yes</td><td><code>demo1</code>, <code>demo2</code> (also <code>studio_demo1</code>, <code>studio_demo2</code>)</td></tr>
+              <tr><td><code>view</code></td><td>Yes</td><td><code>fwh</code> (horizontal), <code>fwv</code> (vertical)</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p>One request returns every configured level's WebRTC URL.
+          <code>auto</code> and <code>audio-only</code> are player strategies, not levels.</p>
+
+        <h6>Response</h6>
+        <pre><code>{
+  "code": 0,
+  "msg": "success",
+  "data": {
+    "quality-levels": {
+      "original": "webrtc://play.example.com/live/demo1-fwh?txTime=...&amp;txSecret=...",
+      "high":     "webrtc://play.example.com/live/demo1-fwh_high?txTime=...&amp;txSecret=...",
+      "standard": "webrtc://play.example.com/live/demo1-fwh_standard?txTime=...&amp;txSecret=...",
+      "economic": "webrtc://play.example.com/live/demo1-fwh_economic?txTime=...&amp;txSecret=..."
+    }
+  }
+}</code></pre>
+        <p>Only levels configured in Studios are returned; unconfigured levels are omitted.</p>
+
+        <h6>Errors</h6>
+        <div class="api-doc-table-wrap">
+          <table class="api-doc-table">
+            <thead><tr><th>HTTP</th><th>Reason</th></tr></thead>
+            <tbody>
+              <tr><td><code>400</code></td><td>Missing or invalid <code>site</code> / <code>view</code></td></tr>
+              <tr><td><code>401</code></td><td>Missing or invalid API key</td></tr>
+              <tr><td><code>429</code></td><td>Rate limit exceeded</td></tr>
+              <tr><td><code>405</code></td><td>Method not allowed</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="doc-abrplayer" class="api-doc-section">
+        <div class="api-doc-section-head">
+          <span class="api-doc-index">02</span>
+          <div>
+            <h5>AbrPlayer API</h5>
+            <p>Player URL parameters and embedding options.</p>
+          </div>
+        </div>
+
+        <h6>Player URL</h6>
+        <pre><code>https://abrplayer.example.com/?site=demo1&amp;view=fwh&amp;quality=auto</code></pre>
+
+        <h6>Query parameters</h6>
+        <div class="api-doc-table-wrap">
+          <table class="api-doc-table">
+            <thead><tr><th>Parameter</th><th>Values</th><th>Description</th></tr></thead>
+            <tbody>
+              <tr><td><code>site</code></td><td><code>demo1</code>, <code>demo2</code></td><td>Site to play.</td></tr>
+              <tr><td><code>view</code></td><td><code>fwh</code>, <code>fwv</code></td><td>Horizontal or vertical stream.</td></tr>
+              <tr><td><code>quality</code></td><td><code>auto</code>, <code>original</code>, <code>high</code>, <code>standard</code>, <code>economic</code>, <code>audio-only</code></td>
+                <td><code>auto</code> adapts to bandwidth; the four levels are the source/high/standard/economic
+                  streams configured in the backend; <code>audio-only</code> plays the 720P audio track with a snapshot.</td></tr>
+              <tr><td><code>embedded</code></td><td><code>1</code>, <code>true</code></td><td>Hide the player chrome and fill the frame (for iframes). The video is
+                scaled to cover the container, so there are no side bars and the overflowing edges are cropped.</td></tr>
+              <tr><td><code>autoplay</code></td><td><code>1</code>, <code>true</code></td><td>Start playback automatically; only applies in embedded mode.</td></tr>
+              <tr><td><code>muted</code></td><td><code>1</code>, <code>true</code></td><td>Start muted (required by most browsers for autoplay).</td></tr>
+              <tr><td><code>preview</code></td><td><code>grid</code></td><td>Show the multi-stream preview grid; requires embedded mode.</td></tr>
+              <tr><td><code>controls</code></td><td><code>all</code>, <code>none</code>, or a list</td><td>Iframe only. Comma list of control buttons to
+                <strong>keep</strong> (for example <code>play,time</code>); <code>none</code> hides the whole control bar. Default <code>all</code>.</td></tr>
+              <tr><td><code>hideControls</code></td><td>comma list</td><td>Iframe only. Comma list of control buttons to <strong>hide</strong>
+                (for example <code>fullscreen,mute</code>).</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p>Control tokens: <code>play</code> (alias <code>pause</code>), <code>mute</code> (alias <code>volume</code>),
+          <code>progress</code>, <code>time</code>, <code>fullscreen</code>, <code>rate</code>, <code>live</code>,
+          <code>captions</code>, <code>audio</code>, <code>chapters</code>, <code>descriptions</code>, <code>pip</code>,
+          <code>quality</code>. <code>controls</code> and <code>hideControls</code> only take effect together with
+          <code>embedded=1</code>.</p>
+
+        <h6>Embed example</h6>
+        <pre><code>&lt;iframe
+  src="https://abrplayer.example.com/?site=demo1&amp;view=fwh&amp;quality=standard&amp;embedded=1&amp;autoplay=1&amp;muted=1"
+  allow="autoplay; fullscreen"
+  allowfullscreen
+  style="width:100%;height:100%;border:0"
+&gt;&lt;/iframe&gt;</code></pre>
+        <p>Streams must be configured in the backend (Studios) before they can be played. If a stream
+          does not exist, the player shows no picture.</p>
+
+        <h6>Iframe event control</h6>
+        <p>Keep the iframe loaded and change <code>site</code> / <code>view</code> / <code>quality</code>
+          with <code>postMessage</code>. No iframe reload is required.</p>
+        <p><strong>Do not reload or re-assign the iframe <code>src</code> when switching.</strong> A reloaded
+          document always starts from its URL parameters, and URL parameters override the previously applied
+          selection. If you must remount the iframe, put the new <code>site</code> / <code>view</code> /
+          <code>quality</code> in the new URL, or re-send the state after <code>abrplayer:ready</code>.</p>
+        <pre><code>const frame = document.querySelector('#abrplayer');
+frame.contentWindow.postMessage({
+  type: 'abrplayer:set',
+  site: 'studio_demo2',
+  view: 'fwv',
+  quality: 'high'
+}, '*');</code></pre>
+        <div class="api-doc-table-wrap">
+          <table class="api-doc-table">
+            <thead><tr><th>Message type</th><th>Fields</th><th>Description</th></tr></thead>
+            <tbody>
+              <tr><td><code>abrplayer:set</code></td><td><code>site</code>, <code>view</code>, <code>quality</code>, <code>cdn</code>, <code>muted</code></td><td>Apply any combination in one restart.</td></tr>
+              <tr><td><code>abrplayer:site</code></td><td><code>value</code> or <code>site</code></td><td>Switch site (uses that site's default view unless <code>view</code> is also sent).</td></tr>
+              <tr><td><code>abrplayer:view</code></td><td><code>value</code> or <code>view</code></td><td>Switch horizontal / vertical view.</td></tr>
+              <tr><td><code>abrplayer:quality</code></td><td><code>value</code> or <code>quality</code></td><td>Switch quality level.</td></tr>
+              <tr><td><code>abrplayer:play</code></td><td>-</td><td>Restart with the current selection.</td></tr>
+              <tr><td><code>abrplayer:getState</code></td><td>-</td><td>Ask the player to emit its current state.</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p>The player emits <code>abrplayer:ready</code> once and <code>abrplayer:state</code> after every
+          applied change. Playback results and mute changes are reported with
+          <code>onSuccess</code>, <code>onError</code> and <code>onMute</code>:</p>
+        <pre><code>window.addEventListener('message', (event) =&gt; {
+  const msg = event.data || {};
+  if (msg.source !== 'abrplayer') return;
+
+  if (msg.type === 'abrplayer:ready') {
+    // Control channel is live.
+  } else if (msg.type === 'abrplayer:state') {
+    console.log(msg.site, msg.view, msg.quality, msg.cdn); // requestId matches the command
+  } else if (msg.type === 'onSuccess') {
+    console.log('playing', msg.stream, msg.resolution, msg.requestId);
+  } else if (msg.type === 'onError') {
+    console.warn('play failed', msg.reason, msg.message, msg.requestId);
+  } else if (msg.type === 'onMute') {
+    console.log('muted', msg.muted);
+  }
+});</code></pre>
+        <div class="api-doc-table-wrap">
+          <table class="api-doc-table">
+            <thead><tr><th>Event</th><th>Fields</th><th>Description</th></tr></thead>
+            <tbody>
+              <tr><td><code>onSuccess</code></td><td><code>requestId</code>, <code>trigger</code>, <code>stream</code>, <code>streamSource</code>, <code>quality</code>, <code>resolution</code>, <code>codec</code>, <code>loadTimeMs</code>, <code>site</code>, <code>view</code>, <code>cdn</code></td><td>Playback started; emitted once per attempt. <code>source</code> is always <code>abrplayer</code>; the actual source stream name is in <code>streamSource</code>.</td></tr>
+              <tr><td><code>onError</code></td><td><code>requestId</code>, <code>trigger</code>, <code>phase</code>, <code>reason</code>, <code>message</code>, optional <code>code</code> / <code>stream</code></td><td>Playback could not start (no URL, init/play failure, fatal player error) or a control command failed (<code>phase: 'command'</code>). Fires at most once per attempt, including a 20s no-first-frame timeout.</td></tr>
+              <tr><td><code>onMute</code></td><td><code>muted</code></td><td>Mute state changed (command or player button). When the player starts with <code>muted=1</code>, the initial muted state is also emitted once the control channel is ready.</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p><code>requestId</code> matches the <code>abrplayer:state</code> emitted for the same
+          <code>postMessage</code> command, so the caller can tell which request succeeded or failed.
+          In same-page (non-iframe) usage, register <code>window.AbrPlayerEvents.onSuccess</code>,
+          <code>onError</code> and <code>onMute</code> instead.</p>
+
+        <div class="api-doc-callout">
+          <div>
+            <strong>AbrPlayer package</strong>
+            <span>Download the standalone player. Streams still require backend configuration.</span>
+          </div>
+          <a class="waves-effect waves-light btn download-action" href="/api/download/abrplayer.zip" download>Download abrplayer.zip</a>
+        </div>
+      </section>
+    </div>
+
+    <link href="./css/tcplayer.min.css" rel="stylesheet">
+    <script src="https://video.sdk.qcloudecdn.com/web/TXLivePlayer-1.3.4.min.js"></script>
+    <script src="./js/jquery-3.5.1.min.js"></script>
+    <script src="./js/materialize.min.js"></script>
+    <script src="./js/tcplayer.v4.8.0.min.js"></script>
+    <!-- <script src="./js/vconsole.min.js"></script> -->
+    <script src="./js/copy.min.js"></script>
+    <script src="./js/view.js"></script>
+    
+    <script src="./js/v3/utils.js?v=1.0.13"></script>
+    <script src="./js/v3/abrplayer.js?v=1.0.19"></script>
+    <script src="./js/ppcdn/ppcdn.js?v=1.0.25"></script>
+    <script src="./js/v3/main.js?v=1.0.31"></script>
+
+    <!-- <script src="./js/main-v1.0.3.js"></script> -->
+  </body>
+</html>

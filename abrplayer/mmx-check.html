@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>mmx-origin stream check</title>
+</head>
+<body>
+  <video id="mmx-check-video" playsinline webkit-playsinline muted autoplay></video>
+
+  <script src="./mmxplayer/simulcast/mmxplayer.js"></script>
+  <script>
+    // Headless-browser cross-check used by the backend's stream monitor
+    // (see backend/monitor_check.go checkMmxOriginPlayable) to verify a
+    // stream directly against the mmx-origin WHEP endpoint, bypassing
+    // Tencent entirely. Loaded via chromedp with ?url=<WHEP URL>. Only
+    // run when Tencent's own pull has already been confirmed down, to
+    // tell apart "the stream itself is actually offline" from "only the
+    // Tencent pull path/edge is degraded" before alerting - see
+    // doc/backend-api.md "流监控".
+    const params = new URLSearchParams(window.location.search);
+    const source = params.get('url');
+
+    window.__monitorResult = null;
+
+    function finish(ok, message) {
+      if (window.__monitorResult) return; // first result wins
+      window.__monitorResult = { ok: ok, message: message || '' };
+    }
+
+    if (!source) {
+      finish(false, 'missing url parameter');
+    } else {
+      try {
+        const video = document.getElementById('mmx-check-video');
+        // WHEP session negotiation succeeding (onConnected) only proves
+        // the origin answered - MediaMTX can still return a valid SDP
+        // answer even if no publisher is actually live upstream. Only
+        // treat this as a real success once the video element actually
+        // starts playing (frames genuinely flowing), same bar
+        // monitor-check.html holds Tencent playback to.
+        video.addEventListener('playing', function () {
+          finish(true, 'playing');
+        });
+        const reader = new MediaMTXWebRTCReader({
+          url: source,
+          onTrack: (evt) => {
+            if (evt.track.kind !== 'video' && evt.track.kind !== 'audio') return;
+            if (video.srcObject !== evt.streams[0]) {
+              video.srcObject = evt.streams[0];
+            }
+          },
+          onError: (err) => {
+            finish(false, String(err));
+          }
+        });
+      } catch (e) {
+        finish(false, 'init failed: ' + (e && e.message ? e.message : e));
+      }
+    }
+  </script>
+</body>
+</html>

@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>stream monitor check</title>
+</head>
+<body>
+  <video id="player-container-id" playsinline webkit-playsinline muted></video>
+
+  <script src="https://video.sdk.qcloudecdn.com/web/TXLivePlayer-1.3.4.min.js"></script>
+  <script src="./js/tcplayer.v4.8.0.min.js"></script>
+  <script>
+    // Headless-browser probe used by the backend's stream monitor
+    // (see backend/monitor_check.go). Loaded via chromedp with ?url=<webrtc
+    // URL>, it attempts playback exactly like the real player page and
+    // reports the result on window.__monitorResult for chromedp to poll.
+    //
+    // Besides "does this URL play" (ok), it also samples the received audio
+    // for a short window after playback starts and reports one of:
+    //   'ok'        - audio RTP packets are arriving
+    //   'no_audio'  - no audio track / no audio RTP packets at all
+    //   ''          - couldn't tell (no webrtc stats observed this check)
+    // The backend turns a transition into/out of a lost state into a Lark
+    // alert.
+    //
+    // NOTE: "audio RTP flowing but silent content" is deliberately NOT
+    // reported. The check page must keep <video> muted so headless Chrome
+    // allows autoplay, and this SDK derives audioLevel from playback output,
+    // so it reads ~0 even for perfectly audible streams. Using it produced
+    // false "silent" alerts that then never recovered (and unmuting to fix
+    // that stalled headless playback in the container). audioLevel is still
+    // sampled and put in the diagnostic detail only.
+    const params = new URLSearchParams(window.location.search);
+    const source = params.get('url');
+    const video = document.getElementById('player-container-id');
+    // How long to watch the audio after 'playing' before classifying it.
+    const AUDIO_SAMPLE_MS = 5000;
+
+    window.__monitorResult = null;
+    window.__monitorStage = 'initializing';
+
+    let finished = false;
+    function finish(result) {
+      if (finished) return; // first result wins
+      finished = true;
+      window.__monitorStage = 'done';
+      window.__monitorResult = result;
+    }
+
+    // A bug in this probe page is not evidence that the stream is down.
+    // Surface it explicitly so the backend records an inconclusive probe
+    // instead of converting a JavaScript error into a false stream alert.
+    window.addEventListener('error', function (event) {
+      const message = event && event.message ? event.message : 'unknown page error';
+      finish({ ok: false, message: 'probe error: ' + message, audio: '' });
+    });
+    window.addEventListener('unhandledrejection', function (event) {
+      const reason = event && event.reason;
+      finish({ ok: false, message: 'probe error: ' + (reason && reason.message ? reason.message : reason), audio: '' });
+    });
+
+    if (!source) {
+      finish({ ok: false, message: 'missing url parameter', audio: '' });
+    } else {
+      let statsEvents = 0;
+      let sawAudioObject = false;
+      let audioPacketsFirst = null;
+      let audioPacketsMax = 0;
+      let audioLevelSamples = 0;
+      let audioLevelMax = 0;
+      let played = false;
+
+      function rawDetail(prefix) {
+        // Full raw counters so the backend log explains exactly why a check
+        // was classified the way it was.
+        return prefix +
+          ` [events=${statsEvents} hasAudioObj=${sawAudioObject}` +
+          ` pktFirst=${audioPacketsFirst} pktMax=${audioPacketsMax}` +
+          ` lvlSamples=${audioLevelSamples} lvlMax=${audioLevelMax.toFixed(5)}` +
+          ` muted=${video.muted}]`;
+      }
+
+      function classifyAudio() {
+        if (statsEvents === 0) {
+          return { audio: '', detail: rawDetail('no webrtc stats observed') };
+        }
+        const packetsAdvanced = sawAudioObject &&
+          audioPacketsFirst !== null && audioPacketsMax > audioPacketsFirst;
+        if (!packetsAdvanced) {
+          return { audio: 'no_audio', detail: rawDetail('no audio packets') };
+        }
+        // Packets are flowing -> audio is being delivered to the viewer.
+        // Do NOT judge "silent" from audioLevel (see the note above): the
+        // muted element pins it at ~0 even when the stream is audible.
+        return { audio: 'ok', detail: rawDetail('audio packets flowing') };
+      }
+
+      try {
+        window.__monitorStage = 'connecting';
+        const player = new TCPlayer('player-container-id', {
+          autoplay: true,
+          webrtcConfig: {
+            connectTimeout: 5,
+            connectRetryDelay: 1,
+            connectRetryCount: 1,
+            receiveVideo: true,
+            receiveAudio: true
+          },
+          sources: [source]
+        });
+
+        player.on('webrtcstats', function (event) {
+          const data = event && event.data;
+          if (!data) return;
+          statsEvents++;
+          const audio = data.audio;
+          if (audio && typeof audio === 'object') {
+            sawAudioObject = true;
+            if (typeof audio.packetsReceived === 'number') {
+              if (audioPacketsFirst === null) audioPacketsFirst = audio.packetsReceived;
+              if (audio.packetsReceived > audioPacketsMax) audioPacketsMax = audio.packetsReceived;
+            }
+            if (typeof audio.audioLevel === 'number' && isFinite(audio.audioLevel)) {
+              audioLevelSamples++;
+              if (audio.audioLevel > audioLevelMax) audioLevelMax = audio.audioLevel;
+            }
+          }
+        });
+
+        player.on('playing', function () {
+          if (played) return;
+          played = true;
+          window.__monitorStage = 'sampling_audio';
+          // NB: keep the element muted and the browser's --mute-audio in
+          // place. Unmuting here (and/or running Chrome with audio output
+          // enabled) made headless playback stall/time out in the
+          // container, which surfaced as false "流异常" for perfectly fine
+          // streams. Audio presence is judged from the RTP stats below
+          // instead, which don't require audible output.
+          setTimeout(function () {
+            const cls = classifyAudio();
+            finish({ ok: true, message: 'playing', audio: cls.audio, audioDetail: cls.detail });
+          }, AUDIO_SAMPLE_MS);
+        });
+
+        player.on('error', function (event) {
+          if (played) return; // keep the scheduled audio-sampling result
+          const code = event && event.data && event.data.code;
+          finish({ ok: false, message: 'player error code=' + code, audio: '' });
+        });
+      } catch (e) {
+        finish({ ok: false, message: 'probe error: init failed: ' + (e && e.message ? e.message : e), audio: '' });
+      }
+    }
+  </script>
+</body>
+</html>
