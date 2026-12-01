@@ -42,23 +42,13 @@ window.PpcdnPlayer = (function () {
         } catch (e) {}
     }
 
-    // The SDK's own client-side ABR (abr-engine.mjs in the bundle) measures the
-    // link with a same-origin static asset. Its defaults (sdk/pplayer-sdk.js,
-    // favicon.ico) do not exist on this deployment, so point it at the same
-    // asset the tencent line probes, with the SDK bundle as a fallback. This
-    // only configures the SDK's probe; layer decisions stay inside the SDK.
-    function configureAbrProbe() {
-        const urls = (typeof window.resolveBandwidthTestUrls === 'function')
-            ? window.resolveBandwidthTestUrls()
-            : [new URL('NIOES8001.jpeg', document.baseURI).href];
-        try { urls.push(new URL('pplayer-sdk.js', scriptBase).href); } catch (e) {}
-        window.__pplayerBwProbeUrls = urls;
-    }
-
     async function ensureModule() {
         if (state.ready) return;
-        configureAbrProbe();
-        const mod = await import(scriptBase + 'pplayer-sdk.js?v=1.0.24');
+        // The SDK's abr-engine.mjs judges the link from WebRTC receive stats
+        // (RTT, loss, decoded FPS, availableIncomingBitrate) - it no longer
+        // downloads a probe asset, so the old __pplayerBwProbeUrls hook is gone.
+        // Layer decisions stay entirely inside the SDK.
+        const mod = await import(scriptBase + 'pplayer-sdk.js?v=1.0.35');
         state.PPPlayer = (mod && (mod.default || mod.PPPlayer)) || window.PPPlayer;
         state.ready = true;
     }
