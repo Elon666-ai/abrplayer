@@ -1,6 +1,6 @@
 # Tencent 线路 ABR 切换算法（当前实现）
 
-> 适用代码：`abrplayer/js/v3/abrplayer.js`（`SCRIPT_VERSION = v1.0.19`）、
+> 适用代码：`abrplayer/js/v3/abrplayer.js`（`SCRIPT_VERSION = v1.0.20`）、
 > `abrplayer/js/v3/main.js` 的起播/选档部分，对应提交 `9e99a59`。
 >
 > 本文以代码为准。改动阈值、确认次数或决策顺序后，请同步更新本文和
@@ -264,23 +264,25 @@ audio 恢复视频比在视频档之间调整更快。
 - 当前档阈值 `DOWNGRADE_THRESHOLDS_KBPS[currentKey]` 存在且 `kbps < 阈值`；
 - 计算出的目标档必须**低于**当前档。
 
-### 6.2 目标选择（固定连降两档）
+### 6.2 目标选择（跳一档；720p 只降一档）
 
 `selectDowngradeStreamForCurrent()`（`abrplayer.js:357`）→
-`getTwoLevelsDownStreamName()`（`abrplayer.js:224`）：
+`getDowngradeTargetStreamName()`（`abrplayer.js:224`）：
 
 | 当前档 | 降级目标 | 跨度 |
 | --- | --- | --- |
 | `original`（1440p） | `standard`（720p） | 2 档 |
 | `high`（1080p） | `economic`（360p） | 2 档 |
-| `standard`（720p） | `bottom`（audio-only） | 2 档 |
-| `economic`（360p） | `bottom`（audio-only） | 1 档（下面已无档位） |
+| `standard`（720p） | `economic`（360p） | 1 档（视频档不直接跳 audio） |
+| `economic`（360p） | `bottom`（audio-only） | 1 档 |
 | `bottom` | 不降 | — |
 
 - 探针只决定“要不要降”，不再通过 `selectBestStreamByBitrate()` 决定落点：
-  即使读数远低于阈值，一次也只降两档。
-- 目标档不可用时向下找最近的可用档；`rank - 2` 小于 0 时落在 `bottom`。
-- 例：1440p 在 219 kbps 下仍然先落到 720p，下一次探针再决定是否降到 audio。
+  只要触发降级，落点就是上表固定的那一档，与读数低到什么程度无关。
+- 1440p / 1080p 向下跳一档；720p 是例外，只降到 360p，避免视频档在探针
+  判定下直接跳到 audio-only。audio-only 只由 360p 继续降、卡顿或致命错误进入。
+- 目标档不可用时向下找最近的可用档；360p 以下只有 audio。
+- 例：1440p 在 219 kbps 下落到 720p；720p 在 219 kbps 下落 360p。
 
 ### 6.3 确认次数
 
@@ -295,14 +297,14 @@ confirmCount = (gap >= 2) ? 1 : 3
 - **目标流改变则计数清零**（`consecutiveProbeLowTarget`）；
 - 达到确认次数才调用 `performDowngrade(..., measuredKbps)`。
 
-由于固定连降两档，1440p/1080p/720p 的降级都是跨 2 档（1 个样本立即执行），
-只有 360p → audio 是跨 1 档（需要 3 个连续样本）。
+1440p → 720p、1080p → 360p 跨 2 档，1 个样本立即执行；
+720p → 360p、360p → audio 跨 1 档，需要 3 个连续同目标样本（约 24–36 s）。
 
 日志（进度日志受 60 s 节流，最终触发日志不受限）：
 
 ```text
-[ABR] Downgrade probe low x1/1: 219.2 kbps < 500 kbps threshold (standard) via bandwidth probe -> ..._audio
-[ABR] DOWNGRADE triggered! Reason: ... demo1-fwh_standard -> demo1-fwh_audio
+[ABR] Downgrade probe low x3/3: 219.2 kbps < 500 kbps threshold (standard) via bandwidth probe -> ..._economic
+[ABR] DOWNGRADE triggered! Reason: ... demo1-fwh_standard -> demo1-fwh_economic
 ```
 
 ### 6.4 执行 `performDowngrade()`（`abrplayer.js:859`）
@@ -315,24 +317,24 @@ if (checkCooldown()) { log "Downgrade ignored due to cooldown"; return }
 if (currentIndex <= 0) return
 
 if (升级后 15 s 内) { target = lastUpgradeFromStream; upgradeBackoffUntil = now + 90s }
-else if (measuredKbps > 0) target = selectDowngradeStreamForCurrent(measuredKbps)   // 固定降两档
-else target = getTwoLevelsDownStreamName(currentIndex)                              // 卡顿：也降两档
+else if (measuredKbps > 0) target = selectDowngradeStreamForCurrent(measuredKbps)   // 固定落点
+else target = getDowngradeTargetStreamName(currentIndex)                            // 卡顿：同样固定落点
 
 只有 targetRank < currentRank 才真正切流
 ```
 
 两条非带宽调用路径：
 
-- **卡顿**：`performDowngrade(reason, false)`（无测量值）→ **连降两档**
-  （720p 卡顿会直接落到 audio-only）；
+- **卡顿**：`performDowngrade(reason, false)`（无测量值）→ 按 §6.2 的固定落点
+  （720p 卡顿落到 360p，不会直接 audio）；
 - **致命错误**：`performDowngrade(reason, true)` → 直接 audio-only，忽略冷却。
 
 ### 6.5 两条降档路径不对称
 
 | 路径 | 目标 | 确认 | 冷却 |
 | --- | --- | --- | --- |
-| 探针低带宽 | 连降两档（1440→720、1080→360、720→audio） | 跨 2 档 1 样本 / 360p→audio 3 样本 | 受 50 s 冷却 |
-| 卡顿 >5 s | **连降两档** | 1 次 | 受 50 s 冷却 |
+| 探针低带宽 | 固定落点（1440→720、1080→360、720→360、360→audio） | 1440/1080 1 样本；720/360 3 样本 | 受 50 s 冷却 |
+| 卡顿 >5 s | 同样的固定落点（720→360） | 1 次 | 受 50 s 冷却 |
 | 致命错误 | audio-only | 1 次 | **不受**冷却 |
 
 ## 7. 升档
@@ -383,7 +385,7 @@ else target = getTwoLevelsDownStreamName(currentIndex)                          
 - `code 1009` 记录开始时间，`code 1010` 计算缓冲时长；
 - `> STALL_THRESHOLD_MS (5000)`：
   - `lastStallTime = now`，`markNetworkIssue()`；
-  - `performDowngrade('Stall > 5000ms', false)` → 连降两档；
+  - `performDowngrade('Stall > 5000ms', false)` → 按 §6.2 的固定落点（720p → 360p）；
   - 上报 `ApiPostPlayLag`。
 
 卡顿降档受 50 s 冷却限制；冷却内只记录 `[Stall]` 和
@@ -436,23 +438,23 @@ audio-only 之后能否回到视频，取决于后续探针是否 ≥300 kbps（
 | 50 s | 冷却结束 |
 | 50 s + 下一个 2 s tick | 第一次探针立即发出（`lastProbeTime=0`） |
 | 之后 | 每 ≥12 s 一次探针（受健康门影响） |
-| 降两档 | 1440p/1080p/720p 的降级固定跨 2 档，1 个样本即执行（约 12 s）；360p→audio 需 3 个样本 |
+| 降档 | 1440p/1080p 跨 2 档，1 个样本即执行（约 12 s）；720p→360p、360p→audio 跨 1 档，需 3 个样本（约 24–36 s） |
 | 升一档 | 1 个达标样本 |
 | 升档观察期 | 15 s；期内异常回滚并禁升 90 s |
 
 最坏情况：3G 起播 720p → 50 s 后才能开始降档；若期间卡顿，卡顿降档被冷却挡掉；
-第一次探针读数偏低时可能直接 audio（见 §12.1）。
+第一次探针读数偏低时要再攒 3 个样本（约 24–36 s）才会降到 360p（见 §12.1）。
 
 ## 10. 降档落点与升档条件
 
-降档落点固定为“当前档向下两档”，与探针读数无关；读数只决定是否触发
-（当前档的降档阈值）：
+降档落点固定（1440p/1080p 跳一档，720p 只降一档），与探针读数无关；读数只
+决定是否触发（当前档的降档阈值）：
 
 | 当前档 | 降档阈值 | 降级落点 |
 | --- | --- | --- |
 | `original`（1440p） | < 2500 | `standard`（720p） |
 | `high`（1080p） | < 1200 | `economic`（360p） |
-| `standard`（720p） | < 500 | `bottom`（audio-only） |
+| `standard`（720p） | < 500 | `economic`（360p） |
 | `economic`（360p） | < 250 | `bottom`（audio-only） |
 | `bottom` | — | 不降 |
 
@@ -467,8 +469,10 @@ audio-only 之后能否回到视频，取决于后续探针是否 ≥300 kbps（
 
 注意：
 
-- 1440p 在 219 kbps 下也只降到 720p，720p 在下一轮探针再降到 audio；
-- 360p → audio 只跨一档，需要 3 个连续样本；
+- 1440p 在 219 kbps 下也只降到 720p；
+- 720p 在 219 kbps（或卡顿）下落到 360p，不会直接 audio；只有 360p 继续
+  触发降档才进 audio；
+- 720p → 360p、360p → audio 都只跨一档，需要 3 个连续样本；
 - 升档只升一档，且要健康、不在冷却/回滚期。
 
 ## 11. 日志对照
@@ -488,7 +492,9 @@ audio-only 之后能否回到视频，取决于后续探针是否 ≥300 kbps（
 | `[Switch] Executing switch to: X via Y` | 真正开始切流（audio 时 `Y` 是 720p 源） |
 | `[Player] playing stream=..., quality=..., level=...` | 新流起播，`isSwitching` 复位 |
 
-### 11.1 一次真实的 3G 事件（`abrplayer.js?v=1.0.19`）
+### 11.1 一次真实的 3G 事件
+
+v1.0.19 实测（720p 直接掉到 audio）：
 
 ```text
 [Init] ... restartQuality=default(720p), stream=demo1-fwh_standard
@@ -501,24 +507,41 @@ audio-only 之后能否回到视频，取决于后续探针是否 ≥300 kbps（
 [Switch] Executing switch to: demo1-fwh_audio via demo1-fwh_standard
 ```
 
+v1.0.20 起 720p 只降到 360p，同一场景预期为：
+
+```text
+[Init] ... restartQuality=default(720p), stream=demo1-fwh_standard
+[Player] playing ... quality=standard ... resolution=1280x720
+[Stall] Heavy lag detected: 7994ms
+[ABR] Downgrade ignored due to cooldown. Reason: Stall > 5000ms (7994ms)
+[BW] Available bandwidth probe result: 219.2 kbps
+[ABR] Downgrade probe low x1/3: 219.2 kbps < 500 kbps threshold (standard) ...
+[ABR] Downgrade probe low x3/3: 219.2 kbps < 500 kbps threshold (standard) ...
+[ABR] DOWNGRADE triggered! ... demo1-fwh_standard -> demo1-fwh_economic
+[Switch] Executing switch to: demo1-fwh_economic
+```
+
 解释：
 
 1. 720p 起播即进入 50 s 冷却；
-2. 8 s 卡顿想连降两档（720p → audio），被冷却忽略；
+2. 8 s 卡顿想降档（720p → 360p），被冷却忽略；
 3. 探针在链路被 720p 占满/刚卡完时读到 219.2 kbps；
-4. 219.2 < 500（720p 的降档阈值）→ 触发降级，落点固定为 audio-only；
-5. 720p → audio 跨 2 档 = 1 个样本即执行；
-6. 全过程没有出现 `..._economic`，因为落点固定是 audio，360p 不再是候选。
+4. 219.2 < 500（720p 的降档阈值）→ 触发降级，落点固定为 360p；
+5. 720p → 360p 只跨 1 档，要攒满 3 个连续样本才切流（约 24–36 s）；
+6. 若 360p 之后读数仍 < 250，再走 360p → audio（同样 3 个样本）。
 
 ## 12. 已知边界与调参注意
 
 ### 12.1 250 / 500 kbps 边界
 
 - 降档阈值是硬边界：360p 低于 250 kbps、720p 低于 500 kbps 就触发降级。
-  219 kbps 同时低于这两条线，所以从 720p 起播时一读到 219 就直接落到 audio。
+  219 kbps 同时低于这两条线，所以从 720p 起播时一读到 219 就会进入
+  “720p → 360p”的降级确认，而不是直接 audio。
 - Chrome Slow 3G 预设本身约 500 kbps / 400 ms RTT，探针理论读数上限约
   350–420 kbps，距 500 只有 80–150 kbps 余量；视频在下载或刚卡完时很容易读到
-  500 以下，从 720p 直接掉到 audio。
+  500 以下，720p 会很快开始降 360p。
+- 720p → 360p 跨 1 档，需要 3 个连续样本；低带宽下每个样本间隔 ≥12 s，
+  所以从读数偏低到真正切到 360p 约 24–36 s。
 
 ### 12.2 探针测量偏差
 
@@ -536,9 +559,9 @@ audio-only 之后能否回到视频，取决于后续探针是否 ≥300 kbps（
 ### 12.4 升降档代价不对称
 
 - 升档：1 个样本，一次一档；
-- 降档：一次两档，跨 2 档的降级 1 个样本即执行（约 12 s）；
-- 360p → audio 是唯一跨 1 档的降级，需要 3 个连续样本；
-- 没有“先降一档试试”的中间态，720p 卡顿或低带宽都会直接落到 audio。
+- 降档跳一档：1440p → 720p、1080p → 360p，1 个样本即执行（约 12 s）；
+- 720p → 360p、360p → audio 只跨一档，需要 3 个连续样本（约 24–36 s）；
+- 视频档不会在探针判定下直接跳 audio：720p 卡顿或低带宽都先落到 360p。
 
 ### 12.5 日志节流
 
@@ -564,14 +587,14 @@ audio-only 之后能否回到视频，取决于后续探针是否 ≥300 kbps（
 | `enterLocalAudioOnlyMode()` | 无调用点（audio-only 走真实切流） |
 | `scheduleAudioOnlyReconnect()` / `AUDIO_ONLY_RECONNECT_*` | 调用条件 `!localAudioOnlyMode` 与 `attachPlayer()` 的赋值冲突，正常 audio-only 会话不可达 |
 | `STREAM_PROFILE_TEMPLATE.bitrate` | 仅展示用途，不参与判定 |
-| `selectBestStreamByBitrate()` / `selectBestStreamBelow()` | 降档改为固定两档后已无调用点 |
+| `selectBestStreamByBitrate()` / `selectBestStreamBelow()` | 降档改为固定落点后已无调用点 |
 | HEVC 回退分支 | 当前梯子无 `standard_hevc`，一般不触发 |
 
 ## 14. 相关文档状态
 
 | 文档 | 状态 |
 | --- | --- |
-| 本文 | 当前实现（v1.0.19，降档固定连降两档） |
+| 本文 | 当前实现（v1.0.20，降档跳一档、720p 只降一档） |
 | `abrplayer/abrplayer-readme.md`「ABR 阈值」 | 阈值摘要，与本文一致；细节以本文为准 |
 | `doc/abrplayer-test-submission.md` §4/§6.3 | **已过时**：缺 `high`/`original` 阈值、缺严重降级 1 样本、缺 audio 跳过冷却 |
 | `abrplayer/README.md` | **已作废**：描述 EWMA/滑动窗口/被动码率/30 s 冷却/五档含 HEVC，与当前代码不符 |
@@ -582,7 +605,8 @@ audio-only 之后能否回到视频，取决于后续探针是否 ≥300 kbps（
 
 | 提交 | 变更 |
 | --- | --- |
-| `v1.0.19` | 降档改为固定连降两档（1440p→720p、1080p→360p、720p→audio），探针只决定是否降档 |
+| `v1.0.20` | 降档改为固定落点（1440p→720p、1080p→360p、720p→360p、360p→audio），探针只决定是否降档 |
+| `v1.0.19` | 降档改为跳档（1440p→720p、1080p→360p、720p→audio），探针只决定是否降档 |
 | `9e99a59` | auto 模式按上次 ABR 实际档位起播（排除 1440p / audio-only），默认 720p |
 | `6c2cb63` / `a20d391` | ppcdn 改为 SDK 内部 ABR（不影响本线路） |
 | `1ea159c` | 修复 fwv 自动切档 |
@@ -594,7 +618,7 @@ audio-only 之后能否回到视频，取决于后续探针是否 ≥300 kbps（
 | --- | --- | --- |
 | `selectBestStreamByBitrate` | 341 | 带宽 → 档位（降档已不再使用） |
 | `selectDowngradeStreamForCurrent` | 357 | 判断是否降档并取落点 |
-| `getTwoLevelsDownStreamName` | 224 | 当前档向下两档的落点 |
+| `getDowngradeTargetStreamName` | 224 | 降档固定落点（720p 只降一档） |
 | `maybeDowngradeByBandwidth` | 591 | 低带宽确认计数与触发 |
 | `probeAvailableBandwidth` | 630 | 执行探针并记录结果 |
 | `playbackHealthyForUpgrade` | 784 | 探针/升档健康门 |

@@ -258,7 +258,7 @@ GET /api/play/txUrl?stream=demo1-fwh_standard_hevc
 
 ```javascript
 const CONFIG = {
-  SCRIPT_VERSION: 'v1.0.19',
+  SCRIPT_VERSION: 'v1.0.20',
   ABR_SWITCH_COOLDOWN_MS: 50000,
   MONITOR_INTERVAL_MS: 2000,
   UPGRADE_PROBE_INTERVAL_MS: 12000,
@@ -293,10 +293,11 @@ const DOWNGRADE_THRESHOLDS_KBPS = {
 };
 ```
 
-升级确认次数为 1。降级固定**连降两档**：1440p → 720p、1080p → 360p、720p → audio，
-探针只决定“要不要降”，不再决定降到哪一档。360p 往下的两档降级会落到 audio，
-跨度算 1 档，需要 `DOWNGRADE_CONFIRM_COUNT = 3` 个连续样本；其余降级跨 2 档，
-按 `SEVERE_DOWNGRADE_CONFIRM_COUNT = 1` 立即执行。卡顿触发的降级同样连降两档。
+升级确认次数为 1。降级落点固定：1440p → 720p、1080p → 360p 跳一档；
+720p → 360p 只降一档（视频档不直接跳 audio）；360p → audio 再降一档。
+探针只决定“要不要降”，不决定降到哪一档。1440p/1080p 的降级跨 2 档，
+按 `SEVERE_DOWNGRADE_CONFIRM_COUNT = 1` 立即执行；720p/360p 的降级跨 1 档，
+需要 `DOWNGRADE_CONFIRM_COUNT = 3` 个连续样本。卡顿触发的降级用同样落点。
 
 起播档位：auto 模式优先按上次 ABR 实际播放的档位起播（保存在 30 天有效的
 `phil_abr_restart_quality` cookie，只记录 `economic` / `standard` / `high`）。

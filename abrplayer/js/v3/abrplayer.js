@@ -1,6 +1,6 @@
 const CONFIG = {
   DEBUG: true,
-  SCRIPT_VERSION: 'v1.0.19',
+  SCRIPT_VERSION: 'v1.0.20',
   ABR_SWITCH_COOLDOWN_MS: 50000,
   MONITOR_INTERVAL_MS: 2000,
   UPGRADE_PROBE_INTERVAL_MS: 12000,
@@ -218,14 +218,15 @@ function getPreviousQualityStreamName(profileOrIndex) {
     return CONFIG.DEFAULT_FALLBACK_STREAM;
 }
 
-// Every judged downgrade drops two rungs at once (1440p -> 720p, 1080p -> 360p,
-// 720p -> audio). If the rung two steps down is missing, fall back to the
-// nearest available rung below it; rank 0 is the floor.
-function getTwoLevelsDownStreamName(profileOrIndex) {
+// A judged downgrade skips a rung: 1440p -> 720p, 1080p -> 360p. 720p is the
+// exception and drops only one rung to 360p, so a video rung never jumps
+// straight to audio-only; 360p -> audio is the last step. If the target rung
+// is missing, fall back to the nearest available rung below it.
+function getDowngradeTargetStreamName(profileOrIndex) {
     const profile = typeof profileOrIndex === 'number' ? STREAM_LADDER[profileOrIndex] : profileOrIndex;
     const rank = getQualityRank(profile);
     if (rank <= 0) return null;
-    const start = Math.max(rank - 2, 0);
+    const start = rank === 1 ? 0 : Math.max(rank - 2, 1);
     for (let i = start; i >= 0; i--) {
         const stream = getPreferredStreamForQuality(QUALITY_ORDER[i]);
         if (stream) return stream;
@@ -364,10 +365,10 @@ function selectDowngradeStreamForCurrent(kbps) {
 
     if (!shouldDowngrade) return null;
 
-    // The probe decides whether to downgrade; the step size is always two
-    // rungs (1440p -> 720p, 1080p -> 360p, 720p -> audio), regardless of how
-    // far the measured bandwidth sits below the threshold.
-    return getTwoLevelsDownStreamName(currentProfile)
+    // The probe decides whether to downgrade; the step size is fixed
+    // (1440p -> 720p, 1080p -> 360p, 720p -> 360p, 360p -> audio) regardless
+    // of how far the measured bandwidth sits below the threshold.
+    return getDowngradeTargetStreamName(currentProfile)
         || getPreviousQualityStreamName(currentProfile);
 }
 
@@ -889,9 +890,9 @@ function performDowngrade(reason, force = false, measuredKbps = 0) {
         ABRState.upgradeBackoffUntil = Date.now() + CONFIG.UPGRADE_BACKOFF_MS;
         console.warn(`[ABR] rollback upgrade during probation. Backoff until ${new Date(ABRState.upgradeBackoffUntil).toISOString()}`);
     } else if (measuredKbps > 0) {
-        targetStream = selectDowngradeStreamForCurrent(measuredKbps) || getTwoLevelsDownStreamName(currentIndex) || getPreviousQualityStreamName(currentIndex);
+        targetStream = selectDowngradeStreamForCurrent(measuredKbps) || getDowngradeTargetStreamName(currentIndex) || getPreviousQualityStreamName(currentIndex);
     } else {
-        targetStream = getTwoLevelsDownStreamName(currentIndex) || getPreviousQualityStreamName(currentIndex);
+        targetStream = getDowngradeTargetStreamName(currentIndex) || getPreviousQualityStreamName(currentIndex);
     }
 
     const targetIndex = STREAM_LADDER.findIndex(s => s.name === targetStream);
