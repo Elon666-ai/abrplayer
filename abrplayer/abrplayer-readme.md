@@ -258,7 +258,7 @@ GET /api/play/txUrl?stream=demo1-fwh_standard_hevc
 
 ```javascript
 const CONFIG = {
-  SCRIPT_VERSION: 'v1.0.33',
+  SCRIPT_VERSION: 'v1.5.2',
   ABR_SWITCH_COOLDOWN_MS: 50000,
   MONITOR_INTERVAL_MS: 2000,
   UPGRADE_PROBE_INTERVAL_MS: 12000,
@@ -317,24 +317,23 @@ audio → 360p 的门槛仍是 1000 kbps。之前 Slow 4G（真实约 1.2 Mbps�
 （`PROBE_SUDDEN_DROP_RATIO = 0.4`，低于上一样本 40% 视为瞬态），下一个仍在低水平
 的样本才从 x1 开始计数。否则单个坏样本就能让 1080p 直接掉到 360p。
 
-降级落点固定：1440p → 720p、1080p → 360p 跳一档；
-720p → 360p 只降一档（视频档不直接跳 audio）；360p → audio 再降一档。
-探针只决定“要不要降”，不决定降到哪一档。1440p/1080p 的降级跨 2 档，
-按 `SEVERE_DOWNGRADE_CONFIRM_COUNT = 1` 执行；720p/360p 的降级跨 1 档，
-需要 `DOWNGRADE_CONFIRM_COUNT = 3` 个连续样本。卡顿触发的降级**不走**这套落点：
-auto 模式下 Heavy lag 直接落到 360p（v1.0.31，v1.0.32 起还包括 SDK 没报卡顿事件、
-只是视频帧不再增长的情况）。
+降级落点固定且**一降到底**（v1.0.34）：1440p / 1080p / 720p 都直接落到 360p
+（视频档不直接跳 audio）；360p → audio 再降一档。探针只决定“要不要降”，不决定
+降到哪一档。1440p/1080p → 360p 跨 2–3 档，按 `SEVERE_DOWNGRADE_CONFIRM_COUNT = 1`
+执行；720p → 360p、360p → audio 跨 1 档，需要 `DOWNGRADE_CONFIRM_COUNT = 3`
+个连续样本。卡顿触发的降级落点相同（360p）：auto 模式下 Heavy lag 直接落到 360p
+（v1.0.31，v1.0.32 起还包括 SDK 没报卡顿事件、只是视频帧不再增长的情况）。
 
 致命播放错误也复用同一套固定落点（v1.0.25）：15 s 观察期内回到升级前的档位，
-否则按 1440p→720p、1080p→360p、720p→360p 下降，只有 360p 才会落到 audio-only，
+否则按 1440p/1080p/720p→360p 下降，只有 360p 才会落到 audio-only，
 不会再从 1080p/1440p 直接跳到 audio。
 
 切流超时（v1.0.27）：ABR 自己的切流若 15 s 内没有收到 `playing`，看门狗先判断是否
 还有进展——仍有元数据/缓冲/媒体数据时延长一个观察窗（慢连接不换档）；完全无进展
 时先按同一档位重新建连（等同手动切档）。连接已出媒体但没起播时先补一次 `play()`
-再等 10 s。连续两个窗口都没起播时，只有升档会回滚到升级前的档位；降级/回退不再
-继续向下换档，而是停掉看门狗、把结果交给播放器自己的错误/结果计时器。audio 切流
-超时则转为 8 s 重连（最多 2 次）。
+再等 10 s。连续两个窗口都没起播时，只有升档会回滚到升级前的档位；降级/回退若这两个
+窗口内一帧媒体都没有，则直接落到 360p（见下段），已出媒体只是没起播时仍停掉看门狗、
+把结果交给播放器自己的错误/结果计时器。audio 切流超时则转为 8 s 重连（最多 2 次）。
 
 切流两窗都没有媒体（v1.0.32）：降级/回退如果连续两个观察窗内 `webrtcstats` 一帧视频
 都没报过（`playerHasMedia()` 为假），说明这一档在当前链路根本拉不到数据，看门狗按卡顿
@@ -381,8 +380,8 @@ SDK 重连预算与 `-2004`（v1.0.30）：`-2004` 是 TXLivePlayer 的 `PLAY_ER
 
 卡顿直落 360p（v1.0.31）：auto 模式下缓冲卡顿超过 `STALL_THRESHOLD_MS`（5 s）时，
 降档目标由 `getStallDowngradeTarget()` 直接指定为 360p（`economic`）：1440p / 1080p / 720p
-卡顿都是同一落点，不再按「1440p→720p、1080p→360p」各降一档；只有 360p 自身卡顿时
-才按固定落点落到 audio-only，视频档不会直接跳 audio。卡顿降档仍受 50 s 冷却与
+卡顿都是同一落点（与带宽降级一致）；只有 360p 自身卡顿时才按固定落点落到
+audio-only，视频档不会直接跳 audio。卡顿降档仍受 50 s 冷却与
 `isSwitching` 限制；升级观察期内发生卡顿仍记一次升档失败并进入退避。手动档不受影响。
 
 上游没有数据时的卡顿（v1.0.32）：SDK 只有在能算出帧率时才发 `1009`/`1010`。上游
@@ -410,28 +409,42 @@ SDK 要连续 10 个零码率样本才发 `1006` 并自行重连，于是既没�
 ## ppcdn 线路 ABR
 
 `cdn=ppcdn` 时换层完全由 `abrplayer/js/ppcdn/pplayer-sdk.js` 内部的客户端 ABR
-完成（同步自上游 pplayer `5975659`，打包在 SDK 里的 `abr-engine.mjs`），页面不再
+完成（v1.0.35 同步自上游 pplayer `57431b7`，打包在 SDK 里的 `abr-engine.mjs`），页面不再
 叠加第二套 ABR 算法（原来的 `js/ppcdn/ppcdn-abr.js` 已删除）：
 
-- 用同源静态资源测速决定升降档（见“带宽探测”），阈值按分辨率：360→720 需要
-  探针 > 600 kbps、720→360 低于 500 kbps；720p/1080p/1440p 的升/降阈值分别是
-  1600/1200、3200/2400。阈值之间保持当前档（滞回）；
-- 升档一次只上一档，且要探针越过阈值；
-- 降档直接选测速能支撑的最高档，所以严重掉速会跨档（例如 1440p → 720p），
-  轻微掉速才逐档下降。
-  普通降档要 2 个连续样本确认；严重降档（跨两档及以上，或探针低于阈值的
-  0.6 倍）只等 1 个样本，避免用户多冻结 12 秒；
-- 视频丢包、RTT、解码 FPS 目前只用于统计/上报，不参与客户端升降档判定；
-- 决策通过 `SELECT_LAYER`（reason `auto_bandwidth`）执行，与手动换层走同一条路径；
+- 判定信号全部来自 WebRTC 接收统计，不再下载测速资源：媒体 RTT（相对本会话基线
+  的 1.3 倍内算稳定、超过 2 倍且高出 120 ms 算拥塞）、丢包率（≥1% 算坏、≥5% 算
+  严重、≤0.3% 才算健康）、解码 FPS（低于源 FPS 的 75%）、到达 FPS（TCP 排队时
+  帧到达变慢）以及接收端容量估计 `availableIncomingBitrate`；
+- 坏样本连续 3 个才降档（`BAD_MEDIA_CONFIRMATIONS`），好样本连续 5 个才考虑升档；
+- 降档一次跨两档（`stepDownTarget`）：1440p → 720p、1080p → 360p，更低的档位
+  夹到最低视频档；最低视频档仍然不健康才停到 audio-only（`audio_only`）。切换后
+  有 5 s settle 期，目标层还没渲染出来时按 `switch_rendering` 处理、不计坏样本；
+- 停在 audio-only 后，要 15 s 连续健康的音频、稳定 RTT 且容量够最低视频档才试着
+  回视频；失败回滚到 audio 并进入升档退避（90 s 起，最长 8 min）；
+- 媒体 RTT > 800 ms 时禁止升档，并把禁升状态锁 5 s；升档先做 10–15 s trial，
+  不健康就回到原来的档位并退避；
+- 决策通过 `SELECT_LAYER`（reason 如 `congestion` / `fps_low` / `decode_stall` /
+  `audio_only` / `upgrade_rollback`）执行，与手动换层走同一条路径；
 - 忽略边缘端下发的 `ABR_RECOMMEND`（服务端 ABR 循环已停用），档位只由播放端决定；
-- 起播由 SDK 自动落到 720p（`maybeApplyInitial720`），之后按链路情况升降档；
+- 起播采用服务端 `TRACKS_INFO` 的 active 轨道；没有 active 时按画面实际分辨率
+  匹配，两者都没有才退回最高档；
 - 换层确认后把接收端的 `jitterBufferTarget`/`playoutDelayHint` 临时压到 0
   （3 秒后恢复原缓冲，`forceLayerRender`），避免新档位的关键帧排在旧档位的
-  迟到帧后面；`Resolution Changed` 日志会附带“距换层多少 ms”；
+  迟到帧后面；`Resolution Changed` 日志会附带“距换层多少 ms”，目标层真正出帧时
+  `notifyLayerRendered()` 会重置 settle 与观察窗；
 - WHEP/控制通道重连时（`beginSession`）丢弃上一会话的当前档位和待切换状态，
   下一次 `TRACKS_INFO` 用服务端 active 轨道或画面实际分辨率重新同步；
   audio-only 会话重建时会先记住新会话真实在播的视频档位（`lastVideoTrackId`），
   避免恢复视频后 ABR 又回到旧会话的档位。
+
+ICE 传输：
+
+- UDP 优先；建连时 UDP RTT > 300 ms 且链路还有余量（`availableIncomingBitrate`
+  ≥ 2.5 Mbps）才改用 TCP，最多切 2 次，避免来回切换；
+- 会话中媒体 RTT 连续 2 个 1 Hz 样本 > 2 s 时，用边缘的 TCP 监听重新协商同一个
+  WHEP 会话；
+- 最近一次成功的传输方式记住 30 分钟，下次优先复用。
 
 页面只保留与 ABR 算法无关的交互：
 
@@ -441,12 +454,6 @@ SDK 要连续 10 个零码率样本才发 `1006` 并自行重连，于是既没�
 - `#quality-select` 里的发布端音频轨显示为 `Audio only`（对应 tencent 的 `bottom`）：
   选择后 SDK 通过 Edge 控制通道暂停视频、只保留音频；再选回 `Auto (ABR)`
   时恢复视频（最低视频档位），自动换层重新打开。
-
-### 测速地址
-
-SDK ABR 默认探测 `sdk/pplayer-sdk.js` 和 `favicon.ico`，这两个路径在本部署里不存在。
-`js/ppcdn/ppcdn.js` 在加载 SDK 前通过 `window.__pplayerBwProbeUrls` 改用 tencent
-线路同一个探测资源 `NIOES8001.jpeg`，并保留 SDK bundle 作为备用地址。
 
 ### 后台回到前台后的会话恢复
 
@@ -527,7 +534,7 @@ localStorage key: abrplayer:fallbackSnapshot
 2. `-2004` 且流名包含下划线：尝试 legacy 流名回退。
 3. HEVC 网络异常：按网络问题降级，不进入 HEVC backoff。
 4. HEVC 非网络错误：回退到 H.264 standard 并进入 HEVC backoff。
-5. 其他 fatal error：15 s 观察期内回到升级前的档位，否则按固定落点下降（1440p→720p、1080p→360p、720p→360p，只有 360p 落到 audio-only）；并暂停自动升档 90 s / 180 s / 600 s（按连续失败次数递增）。
+5. 其他 fatal error：15 s 观察期内回到升级前的档位，否则按固定落点下降（1440p/1080p/720p→360p，只有 360p 落到 audio-only）；并暂停自动升档 90 s / 180 s / 600 s（按连续失败次数递增）。
 
 ## StatAPI 上报
 

@@ -1,6 +1,6 @@
 const CONFIG = {
   DEBUG: true,
-  SCRIPT_VERSION: 'v1.0.33',
+  SCRIPT_VERSION: 'v1.5.2',
   ABR_SWITCH_COOLDOWN_MS: 50000,
   MONITOR_INTERVAL_MS: 2000,
   UPGRADE_PROBE_INTERVAL_MS: 12000,
@@ -89,12 +89,10 @@ const DOWNGRADE_THRESHOLDS_KBPS = {
 
 const QUALITY_ORDER = ['bottom', 'economic', 'standard', 'high', 'original'];
 
-// A stall is an emergency, not a bandwidth judgement: the current rung cannot
-// keep a picture right now, so drop straight to 360p, the rung a viewer would
-// pick to get the picture back. 360p itself still steps down to audio. Both the
-// buffer stall (1009/1010) and the "stream stopped delivering video" stall land
-// here, so heavy lag never stops halfway on a 720p rung that is also empty.
-const STALL_DOWNGRADE_QUALITY = 'economic';
+// Every judged downgrade (bandwidth probe, player error, heavy lag) lands here:
+// 360p, the rung a viewer would pick to get the picture back. 360p itself still
+// steps down to audio-only; a video rung never jumps straight to audio.
+const SAFE_DOWNGRADE_QUALITY = 'economic';
 
 console.log(`[ABR] script loaded: ${CONFIG.SCRIPT_VERSION}`);
 
@@ -293,40 +291,38 @@ function getPreviousQualityStreamName(profileOrIndex) {
     return CONFIG.DEFAULT_FALLBACK_STREAM;
 }
 
-// A judged downgrade skips a rung: 1440p -> 720p, 1080p -> 360p. 720p is the
-// exception and drops only one rung to 360p, so a video rung never jumps
-// straight to audio-only; 360p -> audio is the last step. If the target rung
-// is missing, fall back to the nearest available rung below it.
+// A judged downgrade goes all the way down: 1440p, 1080p and 720p all land on
+// 360p. The probe decides whether to drop, not how far: landing on the safe rung
+// gets the picture back in one switch instead of stalling again on an
+// intermediate rung a moment later. 360p has nothing below it but audio-only, so
+// a video rung never jumps straight to audio. If 360p is missing from the
+// ladder, keep the nearest lower video rung rather than falling to audio.
 function getDowngradeTargetStreamName(profileOrIndex) {
     const profile = typeof profileOrIndex === 'number' ? STREAM_LADDER[profileOrIndex] : profileOrIndex;
     const rank = getQualityRank(profile);
     if (rank <= 0) return null;
-    const start = rank === 1 ? 0 : Math.max(rank - 2, 1);
-    for (let i = start; i >= 0; i--) {
+    const safeRank = getQualityRank({ key: SAFE_DOWNGRADE_QUALITY });
+    if (rank <= safeRank) {
+        return getPreferredStreamForQuality(QUALITY_ORDER[0]) || CONFIG.DEFAULT_FALLBACK_STREAM;
+    }
+    const safeStream = getPreferredStreamForQuality(SAFE_DOWNGRADE_QUALITY);
+    if (safeStream) return safeStream;
+    for (let i = rank - 1; i > safeRank; i--) {
         const stream = getPreferredStreamForQuality(QUALITY_ORDER[i]);
         if (stream) return stream;
     }
-    return CONFIG.DEFAULT_FALLBACK_STREAM;
+    return null;
 }
 
-// Heavy lag (a buffer stall past STALL_THRESHOLD_MS, or a stream that stopped
-// delivering video) lands on 360p directly: 1440p/1080p/720p all go to the same
-// safe rung instead of the judged landing, because the picture has already
-// stopped and waiting one more rung down is wasted. 360p has nothing below it
-// but audio-only, so it keeps the normal one-step landing. If 360p is missing
-// from the ladder, fall back to the regular landing so a stall always changes
-// the rung.
+// Heavy lag (a buffer stall past STALL_THRESHOLD_MS, a stream that stopped
+// delivering video, or a switch that never delivered media) lands on the same
+// safe rung as a judged downgrade, so there is only one landing rule to reason
+// about. 360p itself still steps down to audio-only.
 function getStallDowngradeTarget(profileOrIndex) {
-    const index = typeof profileOrIndex === 'number' ? profileOrIndex : getCurrentStreamIndex();
-    const profile = index >= 0 ? STREAM_LADDER[index] : null;
-    const rank = profile ? getQualityRank(profile) : -1;
-    if (rank <= 0) return null;
-    if (rank <= getQualityRank({ key: STALL_DOWNGRADE_QUALITY })) {
-        return getDowngradeTargetStreamName(profile) || getPreviousQualityStreamName(profile);
-    }
-    return getPreferredStreamForQuality(STALL_DOWNGRADE_QUALITY)
-        || getDowngradeTargetStreamName(profile)
-        || getPreviousQualityStreamName(profile);
+    const target = (profileOrIndex === undefined || profileOrIndex === null)
+        ? getCurrentStreamIndex()
+        : profileOrIndex;
+    return getDowngradeTargetStreamName(target);
 }
 
 function getNextQualityStreamName(profileOrIndex, options = {}) {
@@ -478,9 +474,9 @@ function selectDowngradeStreamForCurrent(kbps) {
 
     if (!shouldDowngrade) return null;
 
-    // The probe decides whether to downgrade; the step size is fixed
-    // (1440p -> 720p, 1080p -> 360p, 720p -> 360p, 360p -> audio) regardless
-    // of how far the measured bandwidth sits below the threshold.
+    // The probe decides whether to downgrade; the landing is always the safe
+    // rung (1440p/1080p/720p -> 360p, 360p -> audio) regardless of how far the
+    // measured bandwidth sits below the threshold.
     return getDowngradeTargetStreamName(currentProfile)
         || getPreviousQualityStreamName(currentProfile);
 }
@@ -1288,9 +1284,9 @@ async function maybeProbeAndUpgrade() {
 
 
 // A fatal player error drops a video rung, but it must use the same fixed
-// landing point as a bandwidth downgrade: 1440p -> 720p, 1080p -> 360p,
-// 720p -> 360p, and only 360p -> audio. A dead 1080p stream is not a reason to
-// jump all the way to audio-only.
+// landing point as a bandwidth downgrade: 1440p/1080p/720p -> 360p, and only
+// 360p -> audio. A dead 1080p stream is not a reason to jump all the way to
+// audio-only.
 function getFatalDowngradeTarget() {
     if (shouldRollbackUpgrade()) return ABRState.lastUpgradeFromStream;
     const currentIndex = getCurrentStreamIndex();
