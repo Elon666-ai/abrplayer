@@ -258,7 +258,7 @@ GET /api/play/txUrl?stream=demo1-fwh_standard_hevc
 
 ```javascript
 const CONFIG = {
-  SCRIPT_VERSION: 'v1.0.27',
+  SCRIPT_VERSION: 'v1.0.28',
   ABR_SWITCH_COOLDOWN_MS: 50000,
   MONITOR_INTERVAL_MS: 2000,
   UPGRADE_PROBE_INTERVAL_MS: 12000,
@@ -337,6 +337,13 @@ audio → 360p 的门槛仍是 1000 kbps。之前 Slow 4G（真实约 1.2 Mbps�
 `maybeProbeAndUpgrade()` 直接返回，不发起任何带宽探针；50 s 冷却的判断也提前到
 探针之前。切流不再清零 `probedBandwidthKbps`，切流后的第一个样本仍与切流前的值
 比较，`PROBE_SUDDEN_DROP_RATIO` 的瞬态保护继续生效。
+
+ABR 切流与手动选档同路径（v1.0.28）：`safeSwitchToStream()` 先打印并执行
+`[Init] Checking capabilities...`（`initStatApiConfig()` / `detectHevcCapability()`，
+启动后已缓存、立即返回），再解析档位地址，再 `attachPlayer()`，日志与调用顺序都和
+手动选档一致。`attachPlayer()` 每次都会递增 `playerGeneration`；异步切流在解析地址
+前后各校验一次，若期间已有更新的播放器（手动选档、换台、或更新的 ABR 切流）被挂上，
+就放弃本次切流，避免旧切流把新播放器覆盖掉。
 
 起播档位：auto 模式优先按上次 ABR 实际播放的档位起播（保存在 30 天有效的
 `phil_abr_restart_quality` cookie，只记录 `economic` / `standard` / `high`）。

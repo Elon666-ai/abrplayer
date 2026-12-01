@@ -1,6 +1,6 @@
 const CONFIG = {
   DEBUG: true,
-  SCRIPT_VERSION: 'v1.0.27',
+  SCRIPT_VERSION: 'v1.0.28',
   ABR_SWITCH_COOLDOWN_MS: 50000,
   MONITOR_INTERVAL_MS: 2000,
   UPGRADE_PROBE_INTERVAL_MS: 12000,
@@ -159,6 +159,11 @@ let lastAudioDebugLogTime = 0;
 let audioOnlyReconnectTimer = null;
 let audioOnlyReconnectAttempts = 0;
 let switchWatchdogTimer = null;
+// Incremented every time a player is attached. An async switch captures this
+// before awaiting the level URL; if another player appears meanwhile (a manual
+// quality pick, a site change, or a newer ABR switch), the stale switch aborts
+// instead of attaching over the newer one.
+let playerGeneration = 0;
 let localAudioOnlyMode = false;
 let localAudioOnlySourceStream = null;
 let resolutionMonitorEl = null;
@@ -1302,6 +1307,7 @@ function destroyPlayer() {
 }
 
 function attachPlayer(options) {
+  playerGeneration += 1;
   // When handing over to audio-only, capture the frame that is still on screen
   // before destroyPlayer() tears the video element down.
   if (options.audioOnly && tcplayer && typeof captureAndStoreSnapshot === 'function') {
@@ -1582,16 +1588,33 @@ function startMonitorLoop() {
 }
 
 async function safeSwitchToStream(streamKey, switchType = 'manual') {
+  const switchGen = playerGeneration;
   const targetAudioOnlyByName = isAudioOnlyStream(streamKey, '');
   const playbackStreamKey = targetAudioOnlyByName ? getAudioOnlyPlaybackStreamName(streamKey) : streamKey;
   // The ABR must not sample the link while this switch is settling.
   pauseAbrBandwidthProbe(`switch to ${streamKey}`);
+
+  // Same pre-flight as a manual quality pick (main.js:startLevelStream): run the
+  // capability/stat init that every manual switch awaits, so an ABR switch
+  // enters attachPlayer through the identical sequence (and logs the same
+  // [Init] line). Both calls are memoized after startup and return immediately.
+  console.log('[Init] Checking capabilities...');
+  try { if (typeof initStatApiConfig === 'function') await initStatApiConfig(); } catch (e) {}
+  try { if (typeof detectHevcCapability === 'function') await detectHevcCapability(); } catch (e) {}
+  if (switchGen !== playerGeneration) {
+      console.warn(`[Switch] ${streamKey} superseded by a newer player before the URL was resolved; aborting.`);
+      return;
+  }
 
   // Resolve through the level API first so per-level address overrides apply.
   let level = getQualityKey(getStreamProfile(streamKey));
   if (level === 'bottom' || level === 'auto') level = 'standard';
   let url = level && typeof getWebrtcUrlForLevel === 'function' ? await getWebrtcUrlForLevel(level) : null;
   if (!url) url = await getWebrtcUrl(playbackStreamKey);
+  if (switchGen !== playerGeneration) {
+      console.warn(`[Switch] ${streamKey} superseded by a newer player while resolving the URL; aborting.`);
+      return;
+  }
   if (!url) {
       console.warn(`[Switch] Failed to get URL for ${playbackStreamKey}`);
       ABRState.isSwitching = false;
