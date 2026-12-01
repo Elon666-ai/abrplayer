@@ -603,7 +603,6 @@ async function captureAndStoreSnapshot(streamName, force) {
             updatedAt: new Date().toISOString()
         }));
         lastSnapshotStoreAt = now;
-        console.log(`[Snapshot] stored local fallback stream=${baseStream}, source=${streamName}, resolution=${canvas.width}x${canvas.height}`);
         return true;
     } catch (err) {
         console.warn(`[Snapshot] local store failed: ${err && err.message ? err.message : err}`);
@@ -653,10 +652,6 @@ async function renderAudioFallbackSnapshot(streamName) {
         if (!raw) throw new Error('local snapshot not found');
         const snapshot = JSON.parse(raw);
         if (!snapshot || !snapshot.image) throw new Error('local snapshot invalid');
-        const requestedStream = normalizeSnapshotStreamName(streamName);
-        if (snapshot.streamName && requestedStream && snapshot.streamName !== requestedStream) {
-            console.log(`[Snapshot] using last local fallback from ${snapshot.streamName} for audio stream=${requestedStream}`);
-        }
         const image = await new Promise((resolve, reject) => {
             const img = new Image();
             img.onload = () => resolve(img);
@@ -675,7 +670,6 @@ async function renderAudioFallbackSnapshot(streamName) {
         // Audio-only keeps this frame as its permanent poster; the next video
         // playback explicitly unfreezes it.
         pinFrozenFrame();
-        console.log(`[Snapshot] audio fallback local snapshot rendered stream=${snapshot.streamName || 'unknown'}, resolution=${width}x${height}`);
         return true;
     } catch (err) {
         console.warn(`[Snapshot] audio fallback local snapshot unavailable: ${err && err.message ? err.message : err}`);
@@ -730,7 +724,6 @@ function downloadVideoSnapshot(label) {
         a.click();
         document.body.removeChild(a);
 
-        console.log(`[Snapshot] downloaded ${filename} (${canvas.width}x${canvas.height})`);
         return true;
     } catch (err) {
         console.warn(`[Snapshot] download failed: ${err && err.message ? err.message : err}`);
