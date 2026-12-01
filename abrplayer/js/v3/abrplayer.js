@@ -1,6 +1,6 @@
 const CONFIG = {
   DEBUG: true,
-  SCRIPT_VERSION: 'v1.0.32',
+  SCRIPT_VERSION: 'v1.0.33',
   ABR_SWITCH_COOLDOWN_MS: 50000,
   MONITOR_INTERVAL_MS: 2000,
   UPGRADE_PROBE_INTERVAL_MS: 12000,
@@ -8,6 +8,10 @@ const CONFIG = {
   ABR_PROBE_LOG_INTERVAL_MS: 60000,
   AUDIO_DEBUG_LOG_INTERVAL_MS: 60000,
   LOG_NORMAL_AUDIO_STATS: false,
+  // The SDK emits 1001-1008 for every connect/retry attempt; on a weak link
+  // that is a line every second. They are still recorded on the player (the
+  // switch watchdog counts them as progress) and only this log is muted.
+  LOG_WEBRTC_EVENTS: false,
   ZERO_BANDWIDTH_PROBE_INTERVAL_MS: 60000,
   AUDIO_ONLY_RECONNECT_DELAY_MS: 8000,
   AUDIO_ONLY_RECONNECT_MAX_ATTEMPTS: 2,
@@ -1590,7 +1594,9 @@ function attachPlayer(options) {
           // retrying, so the watchdog must not rebuild the player underneath it.
           player.__abrLastConnectEventAt = Date.now();
           player.__abrLastConnectCode = d.code;
-          console.log(`[WebRTC] event=${d.code} ${WEBRTC_EVENT_NAMES[d.code] || ''} after ${Date.now() - attachAt} ms (${ABRState.currentStream || 'stream'})`);
+          if (CONFIG.LOG_WEBRTC_EVENTS) {
+              console.log(`[WebRTC] event=${d.code} ${WEBRTC_EVENT_NAMES[d.code] || ''} after ${Date.now() - attachAt} ms (${ABRState.currentStream || 'stream'})`);
+          }
       }
       if (d.code === 1009) {
           stBuffTime = Date.now();

@@ -33,7 +33,7 @@
 
 ### 2.1 逻辑档位
 
-`STREAM_PROFILE_TEMPLATE`（`abrplayer.js:100`）定义五个逻辑档，
+`STREAM_PROFILE_TEMPLATE`（`abrplayer.js:104`）定义五个逻辑档，
 `QUALITY_ORDER = ['bottom', 'economic', 'standard', 'high', 'original']`。
 
 | rank | key | 流名（`{base}`=`demo1-fwh` 为例） | 标称码率 | 画质 |
@@ -166,7 +166,7 @@ const DOWNGRADE_THRESHOLDS_KBPS = { // 当前档 低于该值才考虑降档
 ### 4.1 起播档位记忆
 
 相关函数：`savedAbrStartQuality()` / `rememberAbrPlaybackQuality()`
-（`abrplayer.js:268-280`）。
+（`abrplayer.js:272-284`）。
 
 - cookie：`phil_abr_restart_quality`，有效期 30 天。
 - 只有 ABR 自己的切流（`safeSwitchToStream()`）会写入，且只写
@@ -205,7 +205,7 @@ const DOWNGRADE_THRESHOLDS_KBPS = { // 当前档 低于该值才考虑降档
 
 ### 5.1 监控循环
 
-`startMonitorLoop()`（`abrplayer.js:1793`）每 2 s 执行一次：
+`startMonitorLoop()`（`abrplayer.js:1799`）每 2 s 执行一次：
 
 ```text
 if (!tcplayer || !autoSelectActive || !currentStream) return
@@ -214,7 +214,7 @@ if (!audioOnly && checkCooldown()) { resetAbrCounters(); return }
 await maybeProbeAndUpgrade()
 ```
 
-### 5.2 `maybeProbeAndUpgrade()`（`abrplayer.js:1186`）
+### 5.2 `maybeProbeAndUpgrade()`（`abrplayer.js:1190`）
 
 ```text
 if (!autoSelectActive || isSwitching || probeInFlight) return
@@ -268,14 +268,14 @@ cache     = 'no-store'
 3. 探针与正在播放的流共用同一条链路，读数仍是**残余带宽**；
 4. 只测一次，没有重复/取中位数；单样本仍有方差，由 §6.3 的瞬态过滤兜底。
 
-`probeAvailableBandwidth()`（`abrplayer.js:1024`）成功时更新
+`probeAvailableBandwidth()`（`abrplayer.js:1028`）成功时更新
 `probedBandwidthKbps`、`lastProbeTime`；失败时也会更新 `lastProbeTime`，
 因此下一次尝试仍在 12 s 后（所谓 0 kbps 退避当前未启用）。
 
 同样的链路，v1.0.24 的读数会比旧版**偏高**（尤其高带宽、高 RTT 的链路）。
 阈值仍按原表校准；升/降档是否合适要以新日志为准。
 
-### 5.4 健康门 `playbackHealthyForUpgrade()`（`abrplayer.js:1178`）
+### 5.4 健康门 `playbackHealthyForUpgrade()`（`abrplayer.js:1182`）
 
 返回 `false`（即**本次不跑探针**）的条件：
 
@@ -290,7 +290,7 @@ audio-only 会跳过卡顿/错误两条检查，因此从 audio 恢复视频比�
 
 ### 6.1 触发条件
 
-`maybeDowngradeByBandwidth()`（`abrplayer.js:975`）：
+`maybeDowngradeByBandwidth()`（`abrplayer.js:979`）：
 
 - 当前档是 `bottom` → 不降；
 - 当前档阈值 `DOWNGRADE_THRESHOLDS_KBPS[currentKey]` 存在且 `kbps < 阈值`；
@@ -300,8 +300,8 @@ audio-only 会跳过卡顿/错误两条检查，因此从 audio 恢复视频比�
 
 ### 6.2 目标选择（跳一档；720p 只降一档）
 
-`selectDowngradeStreamForCurrent()`（`abrplayer.js:467`）→
-`getDowngradeTargetStreamName()`（`abrplayer.js:296`）：
+`selectDowngradeStreamForCurrent()`（`abrplayer.js:471`）→
+`getDowngradeTargetStreamName()`（`abrplayer.js:300`）：
 
 | 当前档 | 降级目标 | 跨度 |
 | --- | --- | --- |
@@ -352,7 +352,7 @@ if (上一样本 P > 0 && 本样本 K < P * 0.4 && 当前无正在确认的低�
 [ABR] DOWNGRADE triggered! Reason: ... demo1-fwh_standard -> demo1-fwh_economic
 ```
 
-### 6.4 执行 `performDowngrade()`（`abrplayer.js:1328`）
+### 6.4 执行 `performDowngrade()`（`abrplayer.js:1332`）
 
 ```text
 if (!autoSelectActive) return
@@ -401,7 +401,7 @@ else target = getDowngradeTargetStreamName(currentIndex)
 
 ## 7. 升档
 
-`performUpgrade()`（`abrplayer.js:1387`），由 `maybeProbeAndUpgrade()` 在降档判定
+`performUpgrade()`（`abrplayer.js:1391`），由 `maybeProbeAndUpgrade()` 在降档判定
 返回 false 后调用。
 
 条件：
@@ -484,7 +484,7 @@ v1.0.24 没有动这张表。之前 audio → 360p 看起来被 1000 kbps 卡住
 一律**直接落到 360p**（`economic`），只有 360p 自身卡顿才按固定落点落到 audio-only，
 视频档不会直接跳 audio。
 
-**路径一：SDK 的缓冲事件**（`attachPlayer()` 的 `debug` 处理，`abrplayer.js:1581`）
+**路径一：SDK 的缓冲事件**（`attachPlayer()` 的 `debug` 处理，`abrplayer.js:1585`）
 
 - `code 1009`（PLAY_WAIT_BEGIN）记录开始时间，`code 1010`（PLAY_WAIT_STOP）计算缓冲时长；
 - `> STALL_THRESHOLD_MS (5000)`：
@@ -522,7 +522,7 @@ v1.0.24 没有动这张表。之前 audio → 360p 看起来被 1000 kbps 卡住
 
 `isFatalPlayerError()`：`[14, 1001, 1002, -2001, -2004, -2005]`。
 
-处理顺序（`error` 事件，`abrplayer.js:1721`）：
+处理顺序（`error` 事件，`abrplayer.js:1727`）：
 
 1. 记录 `lastErrorTime` / `lastErrorCode`；
 2. 若当前是 audio-only：
@@ -558,7 +558,7 @@ v1.0.24 没有动这张表。之前 audio → 360p 看起来被 1000 kbps 卡住
 ### 8.3 audio-only 重连
 
 audio-only 是最后一档，播放器若在 audio-only 上致命错误（如 `-2004`），不会
-再降档，所以错误处理会调用 `scheduleAudioOnlyReconnect()`（`abrplayer.js:953`）
+再降档，所以错误处理会调用 `scheduleAudioOnlyReconnect()`（`abrplayer.js:957`）
 安排 8 s 后重连，最多 2 次：
 
 ```text
@@ -586,15 +586,15 @@ audio-only 是最后一档，播放器若在 audio-only 上致命错误（如 `-
 
 ### 8.5 切流起播看门狗
 
-`armSwitchWatchdog()`（`abrplayer.js:851`）只对 ABR 自己的切流
+`armSwitchWatchdog()`（`abrplayer.js:855`）只对 ABR 自己的切流
 （`upgrade` / `downgrade` / `error_retry` / `legacy_fallback` / `hevc_fallback` / `audio_retry`）生效，
 手动切台不设看门狗。它按「观察窗」工作，观察窗默认 15 s
 （`SWITCH_START_TIMEOUT_MS`）：
 
 1. 观察窗到期时，先看播放器是否**还有进展**：
-   - `playerHasMedia()`（`abrplayer.js:724`）：`webrtcstats` 报告过视频字节/帧/码率，
+   - `playerHasMedia()`（`abrplayer.js:728`）：`webrtcstats` 报告过视频字节/帧/码率，
      或 `readyState ≥ 2`、已解出画面；
-   - `playerHasProgress()`（`abrplayer.js:737`）：`readyState ≥ 1`（已拿到元数据）
+   - `playerHasProgress()`（`abrplayer.js:741`）：`readyState ≥ 1`（已拿到元数据）
      或 `buffered()` 非空，说明链路仍在传输。
 2. **有媒体但没起播**：补一次 `play()`，再用 `SWITCH_PLAY_RETRY_GRACE_MS`
    （10 s）等它出画；仍不出画才进入第 6 条。
@@ -602,6 +602,8 @@ audio-only 是最后一档，播放器若在 audio-only 上致命错误（如 `-
 4. **无媒体、但播放器仍在报 WebRTC 生命周期事件**（`1001`–`1008`，例如 `1005` 表示
    SDK 正在自行重连、`1007/1008` 表示拉流请求开始/成功）：同样再给一个完整观察窗，
    不重建播放器。重建会把 SDK 自己的重连循环清零，等于把它刚建立到一半的连接扔掉。
+   逐条 `[WebRTC] event=...` 日志默认关闭（`CONFIG.LOG_WEBRTC_EVENTS = false`，v1.0.33），
+   这些事件仍然记录在播放器实例上；只有看门狗延长观察窗时会在 `[ABR]` 行里带上最后一次事件码。
 5. **完全无进展、且一整窗内没有任何生命周期事件**：以同一档位重新建连（相当于用户手动切档），
    不立即降档。
 6. 同一档位连续两个观察窗都没起播：
@@ -650,7 +652,6 @@ audio-only 是最后一档，播放器若在 audio-only 上致命错误（如 `-
 ```text
 [ABR] Switch to ..._standard is still connecting after 15000 ms; extending the deadline.
 [ABR] Switch to ..._standard is still connecting after 15000 ms (last WebRTC event 1005); extending the deadline.
-[WebRTC] event=1005 server-reconnect after 3200 ms (..._standard)
 [Switch] target URL: webrtc://<host>/live/..._standard?txSecret=***&txTime=<hex>
 [ABR] Switch to ..._standard has media but is not playing; retrying playback.
 [ABR] Switch to ..._standard did not start within 15000 ms; reconnecting the same rung.
@@ -862,7 +863,7 @@ v1.0.32 起补充：如果这两窗内一帧媒体都没有，降级/回退会�
 
 | 文档 | 状态 |
 | --- | --- |
-| 本文 | 当前实现（v1.0.32：视频帧 5 s 不增长（无 1009/1010 时）也直接落 360p 且不受冷却；切流两窗无媒体时看门狗直接落 360p；v1.0.31：auto 模式下 Heavy lag 落 360p（`getStallDowngradeTarget()`），360p 才继续到 audio；v1.0.30：`-2004` 定义为 SDK 重试耗尽的服务器断开，WebRTC 重试预算恢复为 SDK 默认的 3 次；看门狗把 SDK 生命周期事件也算进展；切流打印脱敏目标地址；v1.0.29：切流后首次出画前报错先同档重试一次；ABR 切流与手动选档共用前置步骤与日志；切流序号防竞态；切流/起播后 8 s 不采集带宽；看门狗不自行降档；致命错误按固定落点降档；探针按后半段测速、切网瞬态样本不降档；audio-only 门槛 1000 kbps；升档失败退避） |
+| 本文 | 当前实现（v1.0.33：`[WebRTC] event=` 逐条日志默认关闭，生命周期事件仍算看门狗进展；v1.0.32：视频帧 5 s 不增长（无 1009/1010 时）也直接落 360p 且不受冷却，切流两窗无媒体时看门狗落 360p；v1.0.31：auto 模式 Heavy lag 落 360p，360p 才到 audio；v1.0.30：`-2004` 为 SDK 重试耗尽的服务器断开，重试预算恢复为 3 次，看门狗把生命周期事件算进展，切流打印脱敏地址；v1.0.29：首次出画前报错先同档重试，ABR 与手动共用前置步骤，切流序号防竞态，切流后 8 s 不采集带宽，致命错误按固定落点降档，探针按后半段测速且瞬态不降档，audio-only 门槛 1000 kbps，升档失败退避） |
 | `abrplayer/abrplayer-readme.md`「ABR 阈值」 | 阈值摘要，与本文一致；细节以本文为准 |
 | `doc/abrplayer-test-submission.md` §4/§6.3 | **已过时**：缺 `high`/`original` 阈值、缺严重降级 1 样本、缺 audio 跳过冷却 |
 | `abrplayer/README.md` | **已作废**：描述 EWMA/滑动窗口/被动码率/30 s 冷却/五档含 HEVC，与当前代码不符 |
@@ -873,6 +874,7 @@ v1.0.32 起补充：如果这两窗内一帧媒体都没有，降级/回退会�
 
 | 提交 | 变更 |
 | --- | --- |
+| `v1.0.33` | `1001`–`1008` 的逐条 `[WebRTC] event=...` 日志默认关闭：弱网下一个连接重试周期每秒一行，日志量过大。事件仍然记录在播放器实例上（`__abrLastConnectEventAt` / `__abrLastConnectCode`），看门狗继续把它们算作进展，并只在延长观察窗的 `[ABR]` 行里带上最后一次事件码。开关为 `CONFIG.LOG_WEBRTC_EVENTS`（默认 `false`，排查时置 `true` 即可恢复） |
 | `v1.0.32` | Heavy lag 补上「SDK 没报 1009/1010」的场景：`webrtcstats` 的累计帧计数（`framesReceived`/`framesDecoded`）连续 `STALL_THRESHOLD_MS` 不增长时，按卡顿落点**直接落到 360p**（`maybeDowngradeForMediaStall()`），并带 `{ emergency: true }` 跳过 50 s 冷却；判定要求页面可见、未暂停、stats 仍在 `MEDIA_STALL_STATS_FRESH_MS` 内上报、每播放器实例只降一次。看门狗第二窗若一帧媒体都没有也直接落 360p，而不是停手等 `-2004`；已出媒体只是没起播时仍不动档位。`performDowngrade()` 新增 `options`（`emergency` 跳过冷却） |
 | `v1.0.31` | auto 模式下 Heavy lag（`Stall > 5000ms`）的降档目标改为**直接 360p**：新增 `getStallDowngradeTarget()`，1440p/1080p/720p 卡顿都落到 `economic`，不再按固定落点各降一档；360p 卡顿仍按固定落点落到 audio-only。`performDowngrade()` 新增 `targetOverride` 参数，override 优先于升级回滚、探针读数和固定落点；升级观察期内卡顿仍记一次升档失败。冷却与 `isSwitching` 限制不变，手动档不受影响 |
 | `v1.0.30` | 澄清 `-2004` = `PLAY_ERR_SERVER_DISCONNECT`（SDK 重试耗尽后的服务器断开，不是地址错误），`webrtcConfig.connectRetryCount` 由 1 恢复为 SDK 默认的 3；看门狗把 `debug` 的 WebRTC 生命周期事件（`1001`–`1008`）也算进展，一整窗内仍有事件时只延长、不重建；切流打印脱敏的 `[Switch]/[Init] target URL` 便于与手动对比（详见 §8.2、§8.5） |
@@ -896,34 +898,34 @@ v1.0.32 起补充：如果这两窗内一帧媒体都没有，降级/回退会�
 
 | 函数 | 行 | 作用 |
 | --- | --- | --- |
-| `selectBestStreamByBitrate` | 451 | 带宽 → 档位（降档已不再使用） |
-| `selectDowngradeStreamForCurrent` | 467 | 判断是否降档并取落点 |
-| `getDowngradeTargetStreamName` | 296 | 降档固定落点（720p 只降一档） |
-| `getStallDowngradeTarget` | 315 | 卡顿（Heavy lag）直接落到 360p；360p 才落到 audio |
-| `markUpgradeFailure` | 493 | 升档失败退避（90/180/600 s） |
-| `maybeResetUpgradeFailure` | 511 | 视频/音频档稳定 60 s 后清零失败退避 |
-| `audioOnlyUpgradeAllowed` | 524 | audio-only 升档 dwell |
-| `playerHasMedia` | 724 | 切流是否已出媒体（stats / readyState / 画面） |
-| `playerHasProgress` | 737 | 切流是否仍有进展（元数据 / buffered） |
-| `armSwitchWatchdog` | 851 | 切流观察窗：延长、同档重连；SDK 生命周期事件也算进展；两窗无媒体时直接落 360p |
-| `recordVideoProgress` | 756 | 用累计帧计数判断视频是否还在到达（media stall 依据） |
-| `mediaStallMs` | 777 | 距最后一次视频帧前进过了多久 |
-| `maybeDowngradeForMediaStall` | 787 | 视频帧停止增长 → 按卡顿落点直接落 360p（跳过冷却） |
-| `pauseAbrBandwidthProbe` / `abrProbePaused` | 432 / 443 | 切流/起播后 8 s 探针静默窗 |
-| `scheduleAudioOnlyReconnect` | 953 | audio-only 失败后的 8 s 重连 |
-| `maybeDowngradeByBandwidth` | 975 | 低带宽确认计数、瞬态过滤与触发 |
-| `probeAvailableBandwidth` | 1024 | 执行探针并记录结果 |
-| `playbackHealthyForUpgrade` | 1178 | 探针/升档健康门 |
-| `maybeProbeAndUpgrade` | 1186 | 每个 tick 的完整决策 |
-| `getFatalDowngradeTarget` | 1290 | 致命错误降档落点（复用固定落点） |
-| `shouldRetrySameRungAfterError` / `retrySameRungAfterError` | 1303 / 1314 | 切换后还没出画就报错：同档重试一次（每档一次） |
-| `performDowngrade` | 1328 | 降档执行（卡顿/探针/致命错误） |
-| `performUpgrade` | 1387 | 升档执行 |
-| `attachPlayer` | 1484 | 建播放器、注册事件、重启监控、递增 `playerGeneration` |
-| `startMonitorLoop` | 1793 | 2 s 监控循环 |
-| `safeSwitchToStream` | 1821 | 手动式前置步骤 → 取地址 → 校验切换序号 → 真正切流 |
-| `playerGeneration` | 180 | 切换序号：旧异步切流在解析地址后发现自己已被更新播放器取代就放弃 |
-| `rememberAbrPlaybackQuality` / `savedAbrStartQuality` | 268 / 276 | 起播档位记忆 |
+| `selectBestStreamByBitrate` | 455 | 带宽 → 档位（降档已不再使用） |
+| `selectDowngradeStreamForCurrent` | 471 | 判断是否降档并取落点 |
+| `getDowngradeTargetStreamName` | 300 | 降档固定落点（720p 只降一档） |
+| `getStallDowngradeTarget` | 319 | 卡顿（Heavy lag）直接落到 360p；360p 才落到 audio |
+| `markUpgradeFailure` | 497 | 升档失败退避（90/180/600 s） |
+| `maybeResetUpgradeFailure` | 515 | 视频/音频档稳定 60 s 后清零失败退避 |
+| `audioOnlyUpgradeAllowed` | 528 | audio-only 升档 dwell |
+| `playerHasMedia` | 728 | 切流是否已出媒体（stats / readyState / 画面） |
+| `playerHasProgress` | 741 | 切流是否仍有进展（元数据 / buffered） |
+| `armSwitchWatchdog` | 855 | 切流观察窗：延长、同档重连；SDK 生命周期事件也算进展；两窗无媒体时直接落 360p |
+| `recordVideoProgress` | 760 | 用累计帧计数判断视频是否还在到达（media stall 依据） |
+| `mediaStallMs` | 781 | 距最后一次视频帧前进过了多久 |
+| `maybeDowngradeForMediaStall` | 791 | 视频帧停止增长 → 按卡顿落点直接落 360p（跳过冷却） |
+| `pauseAbrBandwidthProbe` / `abrProbePaused` | 436 / 447 | 切流/起播后 8 s 探针静默窗 |
+| `scheduleAudioOnlyReconnect` | 957 | audio-only 失败后的 8 s 重连 |
+| `maybeDowngradeByBandwidth` | 979 | 低带宽确认计数、瞬态过滤与触发 |
+| `probeAvailableBandwidth` | 1028 | 执行探针并记录结果 |
+| `playbackHealthyForUpgrade` | 1182 | 探针/升档健康门 |
+| `maybeProbeAndUpgrade` | 1190 | 每个 tick 的完整决策 |
+| `getFatalDowngradeTarget` | 1294 | 致命错误降档落点（复用固定落点） |
+| `shouldRetrySameRungAfterError` / `retrySameRungAfterError` | 1307 / 1318 | 切换后还没出画就报错：同档重试一次（每档一次） |
+| `performDowngrade` | 1332 | 降档执行（卡顿/探针/致命错误） |
+| `performUpgrade` | 1391 | 升档执行 |
+| `attachPlayer` | 1488 | 建播放器、注册事件、重启监控、递增 `playerGeneration` |
+| `startMonitorLoop` | 1799 | 2 s 监控循环 |
+| `safeSwitchToStream` | 1827 | 手动式前置步骤 → 取地址 → 校验切换序号 → 真正切流 |
+| `playerGeneration` | 184 | 切换序号：旧异步切流在解析地址后发现自己已被更新播放器取代就放弃 |
+| `rememberAbrPlaybackQuality` / `savedAbrStartQuality` | 272 / 280 | 起播档位记忆 |
 | `probeBandwidth`（`utils.js`） | 389 | HTTP 测速实现 |
 | `startSiteAbr`（`main.js`） | 1098 | 起播入口 |
 | `pickInitialAutoStream`（`main.js`） | 908 | 起播档位选择 |

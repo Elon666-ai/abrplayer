@@ -258,7 +258,7 @@ GET /api/play/txUrl?stream=demo1-fwh_standard_hevc
 
 ```javascript
 const CONFIG = {
-  SCRIPT_VERSION: 'v1.0.32',
+  SCRIPT_VERSION: 'v1.0.33',
   ABR_SWITCH_COOLDOWN_MS: 50000,
   MONITOR_INTERVAL_MS: 2000,
   UPGRADE_PROBE_INTERVAL_MS: 12000,
@@ -280,7 +280,8 @@ const CONFIG = {
   NETWORK_ERROR_GRACE_MS: 60000,
   BITRATE_DOWN_FACTOR: 0.6,
   STALL_THRESHOLD_MS: 5000,
-  MEDIA_STALL_STATS_FRESH_MS: 10000
+  MEDIA_STALL_STATS_FRESH_MS: 10000,
+  LOG_WEBRTC_EVENTS: false
 };
 ```
 
@@ -371,6 +372,12 @@ SDK 重连预算与 `-2004`（v1.0.30）：`-2004` 是 TXLivePlayer 的 `PLAY_ER
 重选档位 2 s 就能连上。同时看门狗把播放器正在上报的 WebRTC 生命周期事件（`debug` 里的
 `1001`–`1008`，如 `1005` 表示 SDK 正在自行重连）也当作进展：一整窗内还有这类事件时只延长
 观察窗，不重建播放器，避免把 SDK 的重连循环清零。
+
+日志量（v1.0.33）：`1001`–`1008` 的逐条 `[WebRTC] event=...` 日志默认关闭
+（`CONFIG.LOG_WEBRTC_EVENTS = false`）。弱网下 SDK 每个连接/重试周期都会发这些事件，
+一秒一行，日志量过大；事件本身仍然记录在播放器实例上（`__abrLastConnectEventAt` /
+`__abrLastConnectCode`），看门狗继续把它们算作进展，只在延长观察窗的 `[ABR]` 行里带上
+最后一次事件码（`(last WebRTC event 1005)`）。排查连接问题时把开关改为 `true` 即可恢复。
 
 卡顿直落 360p（v1.0.31）：auto 模式下缓冲卡顿超过 `STALL_THRESHOLD_MS`（5 s）时，
 降档目标由 `getStallDowngradeTarget()` 直接指定为 360p（`economic`）：1440p / 1080p / 720p
