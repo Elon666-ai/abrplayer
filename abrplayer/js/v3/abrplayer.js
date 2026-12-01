@@ -1,6 +1,6 @@
 const CONFIG = {
   DEBUG: true,
-  SCRIPT_VERSION: 'v1.0.28',
+  SCRIPT_VERSION: 'v1.0.29',
   ABR_SWITCH_COOLDOWN_MS: 50000,
   MONITOR_INTERVAL_MS: 2000,
   UPGRADE_PROBE_INTERVAL_MS: 12000,
@@ -206,6 +206,12 @@ const ABRState = {
   // (manual behaviour) instead of walking the ladder further down.
   switchStallTarget: null,
   switchStallCount: 0,
+  // True once the rung entered by the last ABR switch reports `playing`. A
+  // fatal error before that first frame is treated like a failed manual pick:
+  // retry the same rung once instead of dropping a level. `errorRetriedStream`
+  // remembers which rung already used its retry.
+  currentStreamHasPlayed: true,
+  errorRetriedStream: null,
   hevcBackoffUntil: 0
 };
 
@@ -1170,6 +1176,31 @@ function getFatalDowngradeTarget() {
     return getPreviousQualityStreamName(currentIndex);
 }
 
+// A rung that errored before it ever painted is a failed start, not proof the
+// rung is dead: a manual viewer would simply pick the same quality again. Retry
+// the same rung once (the retry is capped per rung by errorRetriedStream), then
+// let the normal fatal-error downgrade take over if it fails again.
+function shouldRetrySameRungAfterError() {
+    if (!autoSelectActive) return false;
+    if (!ABRState.currentStream) return false;
+    if (ABRState.currentStreamHasPlayed) return false;
+    // A climb that never started rolls back to where it came from; it must not
+    // be retried as if it were a bad downgrade landing.
+    if (ABRState.lastUpgradeFromStream) return false;
+    if (ABRState.errorRetriedStream === ABRState.currentStream) return false;
+    return true;
+}
+
+function retrySameRungAfterError(errCode) {
+    if (!shouldRetrySameRungAfterError()) return false;
+    const target = ABRState.currentStream;
+    ABRState.errorRetriedStream = target;
+    console.warn(`[ABR] Player error ${errCode} on ${target} before its first frame; retrying the same rung once.`);
+    ABRState.isSwitching = true;
+    safeSwitchToStream(target, 'error_retry');
+    return true;
+}
+
 function performDowngrade(reason, force = false, measuredKbps = 0) {
     if (!autoSelectActive) return;
 
@@ -1308,6 +1339,10 @@ function destroyPlayer() {
 
 function attachPlayer(options) {
   playerGeneration += 1;
+  // A freshly attached player has not painted yet. If it dies before its first
+  // frame the ABR retries the same rung once (manual behaviour) instead of
+  // dropping a level.
+  ABRState.currentStreamHasPlayed = false;
   // When handing over to audio-only, capture the frame that is still on screen
   // before destroyPlayer() tears the video element down.
   if (options.audioOnly && tcplayer && typeof captureAndStoreSnapshot === 'function') {
@@ -1500,6 +1535,11 @@ function attachPlayer(options) {
 
           ABRState.isSwitching = false;
           ABRState.consecutiveHighCount = 0;
+          // The rung painted: a later error is a real degradation, not a failed
+          // start, so the same-rung retry no longer applies. Reset it so the
+          // rung can use its retry again on a future visit.
+          ABRState.currentStreamHasPlayed = true;
+          ABRState.errorRetriedStream = null;
 
         } else if (evt === 'error') {
             clearSwitchWatchdog();
@@ -1526,7 +1566,13 @@ function attachPlayer(options) {
                     scheduleAudioOnlyReconnect(`Player Error Code: ${errCode}`);
                     return;
                 }
-                cleanupPlayerDom();
+                // The rung the ABR just switched to never painted: retry it once
+                // the way a viewer would re-pick the same quality, before the
+                // ladder walks down. Let attachPlayer() tear the dead player
+                // down (manual order) instead of removing the DOM here.
+                if (retrySameRungAfterError(errCode)) {
+                    return;
+                }
                 if (errCode === -2004 && fallbackUnderscoreToLegacy(`Player Error Code: ${errCode}`)) {
                     return;
                 }
@@ -1648,6 +1694,10 @@ async function safeSwitchToStream(streamKey, switchType = 'manual') {
   console.log(`[Switch] Executing switch to: ${streamKey}${sourceSuffix}`);
   ABRState.currentStream = streamKey;
   ABRState.lastSwitchType = switchType;
+  // Moving to a different rung gives it its own single same-rung error retry.
+  if (ABRState.errorRetriedStream && ABRState.errorRetriedStream !== streamKey) {
+      ABRState.errorRetriedStream = null;
+  }
   resetSwitchStallState(streamKey);
   if (switchType === 'manual') resetUpgradeFailureState();
   rememberAbrPlaybackQuality(streamKey);

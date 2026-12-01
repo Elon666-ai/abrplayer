@@ -258,7 +258,7 @@ GET /api/play/txUrl?stream=demo1-fwh_standard_hevc
 
 ```javascript
 const CONFIG = {
-  SCRIPT_VERSION: 'v1.0.28',
+  SCRIPT_VERSION: 'v1.0.29',
   ABR_SWITCH_COOLDOWN_MS: 50000,
   MONITOR_INTERVAL_MS: 2000,
   UPGRADE_PROBE_INTERVAL_MS: 12000,
@@ -344,6 +344,14 @@ ABR 切流与手动选档同路径（v1.0.28）：`safeSwitchToStream()` 先打�
 手动选档一致。`attachPlayer()` 每次都会递增 `playerGeneration`；异步切流在解析地址
 前后各校验一次，若期间已有更新的播放器（手动选档、换台、或更新的 ABR 切流）被挂上，
 就放弃本次切流，避免旧切流把新播放器覆盖掉。
+
+切换后的首个错误（v1.0.29）：ABR 切流刚落地、新档还没出过画就收到致命错误时，先按手动
+方式用**同一档位**重试一次（`error_retry`），不记升档失败、不降档；每档只保留一次这样
+的重试，`playing` 成功后清零，下次再遇到还能再用。这条错误路径不再调用
+`cleanupPlayerDom()`，旧连接统一由 `attachPlayer() → destroyPlayer()` 按「解绑事件 →
+dispose provider → 清 DOM」拆除。
+只有重试仍失败（或该档已经出过画、属于真实劣化）才走 `markUpgradeFailure` + 固定落点
+降档；升级途中未出画的失败仍走观察期回滚。
 
 起播档位：auto 模式优先按上次 ABR 实际播放的档位起播（保存在 30 天有效的
 `phil_abr_restart_quality` cookie，只记录 `economic` / `standard` / `high`）。
