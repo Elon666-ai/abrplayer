@@ -258,7 +258,7 @@ GET /api/play/txUrl?stream=demo1-fwh_standard_hevc
 
 ```javascript
 const CONFIG = {
-  SCRIPT_VERSION: 'v1.0.30',
+  SCRIPT_VERSION: 'v1.0.31',
   ABR_SWITCH_COOLDOWN_MS: 50000,
   MONITOR_INTERVAL_MS: 2000,
   UPGRADE_PROBE_INTERVAL_MS: 12000,
@@ -319,7 +319,8 @@ audio → 360p 的门槛仍是 1000 kbps。之前 Slow 4G（真实约 1.2 Mbps�
 720p → 360p 只降一档（视频档不直接跳 audio）；360p → audio 再降一档。
 探针只决定“要不要降”，不决定降到哪一档。1440p/1080p 的降级跨 2 档，
 按 `SEVERE_DOWNGRADE_CONFIRM_COUNT = 1` 执行；720p/360p 的降级跨 1 档，
-需要 `DOWNGRADE_CONFIRM_COUNT = 3` 个连续样本。卡顿触发的降级用同样落点。
+需要 `DOWNGRADE_CONFIRM_COUNT = 3` 个连续样本。卡顿触发的降级**不走**这套落点：
+auto 模式下 Heavy lag 直接落到 360p（见下文 v1.0.31）。
 
 致命播放错误也复用同一套固定落点（v1.0.25）：15 s 观察期内回到升级前的档位，
 否则按 1440p→720p、1080p→360p、720p→360p 下降，只有 360p 才会落到 audio-only，
@@ -361,6 +362,12 @@ SDK 重连预算与 `-2004`（v1.0.30）：`-2004` 是 TXLivePlayer 的 `PLAY_ER
 重选档位 2 s 就能连上。同时看门狗把播放器正在上报的 WebRTC 生命周期事件（`debug` 里的
 `1001`–`1008`，如 `1005` 表示 SDK 正在自行重连）也当作进展：一整窗内还有这类事件时只延长
 观察窗，不重建播放器，避免把 SDK 的重连循环清零。
+
+卡顿直落 360p（v1.0.31）：auto 模式下缓冲卡顿超过 `STALL_THRESHOLD_MS`（5 s）时，
+降档目标由 `getStallDowngradeTarget()` 直接指定为 360p（`economic`）：1440p / 1080p / 720p
+卡顿都是同一落点，不再按「1440p→720p、1080p→360p」各降一档；只有 360p 自身卡顿时
+才按固定落点落到 audio-only，视频档不会直接跳 audio。卡顿降档仍受 50 s 冷却与
+`isSwitching` 限制；升级观察期内发生卡顿仍记一次升档失败并进入退避。手动档不受影响。
 
 目标地址对比（v1.0.30）：`safeSwitchToStream()` 打印 `[Switch] target URL: ...`，手动
 `startLevelStream()` 打印 `[Init] target URL: ...`；`describePlaybackUrlForLog()` 只把

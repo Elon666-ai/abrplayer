@@ -1,6 +1,6 @@
 const CONFIG = {
   DEBUG: true,
-  SCRIPT_VERSION: 'v1.0.30',
+  SCRIPT_VERSION: 'v1.0.31',
   ABR_SWITCH_COOLDOWN_MS: 50000,
   MONITOR_INTERVAL_MS: 2000,
   UPGRADE_PROBE_INTERVAL_MS: 12000,
@@ -77,6 +77,11 @@ const DOWNGRADE_THRESHOLDS_KBPS = {
 };
 
 const QUALITY_ORDER = ['bottom', 'economic', 'standard', 'high', 'original'];
+
+// A buffer stall is an emergency, not a bandwidth judgement: the current rung
+// cannot keep a picture right now, so drop straight to 360p, the rung a viewer
+// would pick to get the picture back. 360p itself still steps down to audio.
+const STALL_DOWNGRADE_QUALITY = 'economic';
 
 console.log(`[ABR] script loaded: ${CONFIG.SCRIPT_VERSION}`);
 
@@ -289,6 +294,25 @@ function getDowngradeTargetStreamName(profileOrIndex) {
         if (stream) return stream;
     }
     return CONFIG.DEFAULT_FALLBACK_STREAM;
+}
+
+// Heavy lag (a buffer stall past STALL_THRESHOLD_MS) lands on 360p directly:
+// 1440p/1080p/720p all go to the same safe rung instead of the judged landing,
+// because the picture has already stopped and waiting one more rung down is
+// wasted. 360p has nothing below it but audio-only, so it keeps the normal
+// one-step landing. If 360p is missing from the ladder, fall back to the
+// regular landing so a stall always changes the rung.
+function getStallDowngradeTarget(profileOrIndex) {
+    const index = typeof profileOrIndex === 'number' ? profileOrIndex : getCurrentStreamIndex();
+    const profile = index >= 0 ? STREAM_LADDER[index] : null;
+    const rank = profile ? getQualityRank(profile) : -1;
+    if (rank <= 0) return null;
+    if (rank <= getQualityRank({ key: STALL_DOWNGRADE_QUALITY })) {
+        return getDowngradeTargetStreamName(profile) || getPreviousQualityStreamName(profile);
+    }
+    return getPreferredStreamForQuality(STALL_DOWNGRADE_QUALITY)
+        || getDowngradeTargetStreamName(profile)
+        || getPreviousQualityStreamName(profile);
 }
 
 function getNextQualityStreamName(profileOrIndex, options = {}) {
@@ -1213,7 +1237,7 @@ function retrySameRungAfterError(errCode) {
     return true;
 }
 
-function performDowngrade(reason, force = false, measuredKbps = 0) {
+function performDowngrade(reason, force = false, measuredKbps = 0, targetOverride = null) {
     if (!autoSelectActive) return;
 
     let targetStream = CONFIG.DEFAULT_FALLBACK_STREAM;
@@ -1246,7 +1270,13 @@ function performDowngrade(reason, force = false, measuredKbps = 0) {
         return;
     }
 
-    if (shouldRollbackUpgrade()) {
+    if (targetOverride) {
+        // The caller knows the landing (a stall drops straight to 360p). A stall
+        // during an upgrade probation is still the climb's fault, so it keeps
+        // the failure backoff even though the landing is the safe rung.
+        if (shouldRollbackUpgrade()) markUpgradeFailure(`rollback during probation: ${reason}`);
+        targetStream = targetOverride;
+    } else if (shouldRollbackUpgrade()) {
         targetStream = ABRState.lastUpgradeFromStream;
         markUpgradeFailure(`rollback during probation: ${reason}`);
         console.warn(`[ABR] rollback upgrade during probation. Backoff until ${new Date(ABRState.upgradeBackoffUntil).toISOString()}`);
@@ -1474,7 +1504,7 @@ function attachPlayer(options) {
               console.warn(`[Stall] Heavy lag detected: ${buffTime}ms`);
               ABRState.lastStallTime = Date.now();
               markNetworkIssue(`stall ${buffTime}ms`);
-              performDowngrade(`Stall > 5000ms (${buffTime}ms)`, false);
+              performDowngrade(`Stall > 5000ms (${buffTime}ms)`, false, 0, getStallDowngradeTarget());
               ApiPostPlayLag(currentWebrtcUrl, buffTime);
           }
       }
