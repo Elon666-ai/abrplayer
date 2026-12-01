@@ -1,6 +1,6 @@
 const CONFIG = {
   DEBUG: true,
-  SCRIPT_VERSION: 'v1.0.24',
+  SCRIPT_VERSION: 'v1.0.25',
   ABR_SWITCH_COOLDOWN_MS: 50000,
   MONITOR_INTERVAL_MS: 2000,
   UPGRADE_PROBE_INTERVAL_MS: 12000,
@@ -989,6 +989,19 @@ async function maybeProbeAndUpgrade() {
 }
 
 
+// A fatal player error drops a video rung, but it must use the same fixed
+// landing point as a bandwidth downgrade: 1440p -> 720p, 1080p -> 360p,
+// 720p -> 360p, and only 360p -> audio. A dead 1080p stream is not a reason to
+// jump all the way to audio-only.
+function getFatalDowngradeTarget() {
+    if (shouldRollbackUpgrade()) return ABRState.lastUpgradeFromStream;
+    const currentIndex = getCurrentStreamIndex();
+    if (currentIndex > 0) {
+        return getDowngradeTargetStreamName(currentIndex) || getPreviousQualityStreamName(currentIndex);
+    }
+    return getPreviousQualityStreamName(currentIndex);
+}
+
 function performDowngrade(reason, force = false, measuredKbps = 0) {
     if (!autoSelectActive) return;
 
@@ -997,11 +1010,10 @@ function performDowngrade(reason, force = false, measuredKbps = 0) {
     if (force) {
         // A fatal player error means the current rung cannot hold on this link.
         // Record it so the ABR does not climb straight back into the same error,
-        // and prefer returning to the rung we upgraded from when there is one.
-        const rollback = shouldRollbackUpgrade() ? ABRState.lastUpgradeFromStream : null;
+        // but keep the normal rung-by-rung landing instead of forcing audio.
         markUpgradeFailure(reason);
-        if (rollback) targetStream = rollback;
-        console.warn(`[ABR] urgent DOWNGRADE triggered! ${reason}. ${ABRState.currentStream} -> ${targetStream}`);
+        targetStream = getFatalDowngradeTarget() || CONFIG.DEFAULT_FALLBACK_STREAM;
+        console.warn(`[ABR] DOWNGRADE triggered on fatal error! ${reason}. ${ABRState.currentStream} -> ${targetStream}`);
         ABRState.isSwitching = true;
         safeSwitchToStream(targetStream, 'downgrade');
         return;

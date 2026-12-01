@@ -258,7 +258,7 @@ GET /api/play/txUrl?stream=demo1-fwh_standard_hevc
 
 ```javascript
 const CONFIG = {
-  SCRIPT_VERSION: 'v1.0.24',
+  SCRIPT_VERSION: 'v1.0.25',
   ABR_SWITCH_COOLDOWN_MS: 50000,
   MONITOR_INTERVAL_MS: 2000,
   UPGRADE_PROBE_INTERVAL_MS: 12000,
@@ -318,6 +318,10 @@ audio → 360p 的门槛仍是 1000 kbps。之前 Slow 4G（真实约 1.2 Mbps�
 探针只决定“要不要降”，不决定降到哪一档。1440p/1080p 的降级跨 2 档，
 按 `SEVERE_DOWNGRADE_CONFIRM_COUNT = 1` 执行；720p/360p 的降级跨 1 档，
 需要 `DOWNGRADE_CONFIRM_COUNT = 3` 个连续样本。卡顿触发的降级用同样落点。
+
+致命播放错误也复用同一套固定落点（v1.0.25）：15 s 观察期内回到升级前的档位，
+否则按 1440p→720p、1080p→360p、720p→360p 下降，只有 360p 才会落到 audio-only，
+不会再从 1080p/1440p 直接跳到 audio。
 
 切流超时：ABR 自己的切流若 15 s 内没有收到 `playing`，会按固定落点再降一档
 （720p → 360p、360p → audio），不必等 embed 的 20 s 播放超时；audio 切流
@@ -444,7 +448,7 @@ localStorage key: abrplayer:fallbackSnapshot
 2. `-2004` 且流名包含下划线：尝试 legacy 流名回退。
 3. HEVC 网络异常：按网络问题降级，不进入 HEVC backoff。
 4. HEVC 非网络错误：回退到 H.264 standard 并进入 HEVC backoff。
-5. 其他 fatal error：15 s 观察期内回到升级前的档位，否则强制降到 bottom；并暂停自动升档 90 s / 180 s / 600 s（按连续失败次数递增）。
+5. 其他 fatal error：15 s 观察期内回到升级前的档位，否则按固定落点下降（1440p→720p、1080p→360p、720p→360p，只有 360p 落到 audio-only）；并暂停自动升档 90 s / 180 s / 600 s（按连续失败次数递增）。
 
 ## StatAPI 上报
 
