@@ -232,13 +232,13 @@ GET /api/play/txUrl?stream=demo1-fwh_standard_hevc
 
 | 档位 | 逻辑流名 | 播放请求 | 码率 | 编码 |
 | --- | --- | --- | --- | --- |
-| bottom | `{siteName}_audio` | `{siteName}_economic` | 128k audio 逻辑档 | 播放器关闭 video |
+| bottom | `{siteName}_audio` | `{siteName}_standard` | 128k audio 逻辑档 | 播放器关闭 video |
 | economic | `{siteName}_economic` | `{siteName}_economic` | 400k | H.264 |
 | standard_hevc | `{siteName}_standard_hevc` | `{siteName}_standard_hevc` | 600k | HEVC |
 | standard | `{siteName}_standard` | `{siteName}_standard` | 1000k | H.264 |
 | high | `{siteName}` | `{siteName}` | 2000k | H.264 |
 
-`bottom` 是播放器内部逻辑档位。当前实现通过 `getPlaybackStreamForRequest()` 将 `_audio` 逻辑流转换为 `_economic` 播放请求，并设置 `receiveVideo=false`、`receiveAudio=true`。
+`bottom` 是播放器内部逻辑档位。当前实现通过 `getPlaybackStreamForRequest()` 将 `_audio` 逻辑流转换为 `_standard`（720p）播放请求，并设置 `receiveVideo=false`、`receiveAudio=true`；720p 不可用时依次回退到 `original`/`high`/`economic`。
 
 ## HEVC 策略
 
@@ -258,7 +258,7 @@ GET /api/play/txUrl?stream=demo1-fwh_standard_hevc
 
 ```javascript
 const CONFIG = {
-  SCRIPT_VERSION: 'v1.0.20',
+  SCRIPT_VERSION: 'v1.0.21',
   ABR_SWITCH_COOLDOWN_MS: 50000,
   MONITOR_INTERVAL_MS: 2000,
   UPGRADE_PROBE_INTERVAL_MS: 12000,
@@ -414,7 +414,7 @@ localStorage key: abrplayer:fallbackSnapshot
 
 处理顺序：
 
-1. audio-only 兜底流错误：清理错误状态并继续保底。
+1. audio-only 兜底流错误：清理错误状态，8 s 后重连（最多 2 次）；若音频仍在出流则自动取消重连。
 2. `-2004` 且流名包含下划线：尝试 legacy 流名回退。
 3. HEVC 网络异常：按网络问题降级，不进入 HEVC backoff。
 4. HEVC 非网络错误：回退到 H.264 standard 并进入 HEVC backoff。
@@ -455,4 +455,4 @@ audio 统计会输出：
 - 切流仍是断开旧 WebRTC、重新连接新 WebRTC 的 hard switch。
 - ABR 决策完全在浏览器侧完成，服务端不做播放端 ABR。
 - 同源静态资源测速不能完整代表真实 WebRTC 链路。
-- `bottom` 仍是播放器逻辑档位，不是当前 Tencent SRT 的独立播放流；实际 audio-only 使用 `_economic` 流并关闭视频。
+- `bottom` 仍是播放器逻辑档位，不是当前 Tencent SRT 的独立播放流；实际 audio-only 使用 `_standard`（720p）流的音轨并关闭视频。

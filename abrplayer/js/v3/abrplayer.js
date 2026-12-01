@@ -1,6 +1,6 @@
 const CONFIG = {
   DEBUG: true,
-  SCRIPT_VERSION: 'v1.0.20',
+  SCRIPT_VERSION: 'v1.0.21',
   ABR_SWITCH_COOLDOWN_MS: 50000,
   MONITOR_INTERVAL_MS: 2000,
   UPGRADE_PROBE_INTERVAL_MS: 12000,
@@ -1054,6 +1054,8 @@ function attachPlayer(options) {
 
   let stBuffTime = 0;
   playerHandlers.debug = async function(event) {
+    // Ignore events emitted by a player a newer switch already replaced.
+    if (tcplayer !== player) return;
     try {
       const d = event && event.data;
       if (!d) return;
@@ -1075,6 +1077,8 @@ function attachPlayer(options) {
   tcplayer.on('debug', playerHandlers.debug);
 
   playerHandlers.webrtcstats = function(event){
+    // Ignore events emitted by a player a newer switch already replaced.
+    if (tcplayer !== player) return;
     try {
       const data = event.data;
       const vBitrate = (data.video && data.video.bitrate) ? parseInt(data.video.bitrate / 1000) : 0;
@@ -1094,6 +1098,8 @@ function attachPlayer(options) {
   const commonEvents = ['loadstart','error','playing','play','pause','ended'];
   commonEvents.forEach(function(evt){
     const handler = async function(event){
+        // Ignore events emitted by a player a newer switch already replaced.
+        if (tcplayer !== player) return;
         if (evt === 'play') {
           startPlayTime = Date.now();
         } else if (evt === 'playing') {
@@ -1161,12 +1167,15 @@ function attachPlayer(options) {
             
             if (isFatalPlayerError(errCode)) {
                 if (audioOnlyError) {
-                    console.warn(`[ABR] Ignored player error ${errCode} on audio-only fallback stream.`);
+                    console.warn(`[ABR] Ignored player error ${errCode} on audio-only fallback stream; scheduling a reconnect.`);
                     clearPlayerErrorState();
                     ABRState.isSwitching = false;
-                    if (!localAudioOnlyMode) {
-                        scheduleAudioOnlyReconnect(`Player Error Code: ${errCode}`);
-                    }
+                    // Audio-only is the last resort, so a silent failure here
+                    // leaves the player dead. Retry it; a live audio track
+                    // resets the attempt counter via webrtcstats and cancels
+                    // the pending reconnect, so healthy sessions are not
+                    // interrupted.
+                    scheduleAudioOnlyReconnect(`Player Error Code: ${errCode}`);
                     return;
                 }
                 cleanupPlayerDom();
