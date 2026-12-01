@@ -1,6 +1,6 @@
 const CONFIG = {
   DEBUG: true,
-  SCRIPT_VERSION: 'v1.0.31',
+  SCRIPT_VERSION: 'v1.0.32',
   ABR_SWITCH_COOLDOWN_MS: 50000,
   MONITOR_INTERVAL_MS: 2000,
   UPGRADE_PROBE_INTERVAL_MS: 12000,
@@ -48,6 +48,13 @@ const CONFIG = {
   NETWORK_ERROR_GRACE_MS: 60000,
   BITRATE_DOWN_FACTOR: 0.6,
   STALL_THRESHOLD_MS: 5000,
+  // The SDK reports 1009/1010 only while it can compute a frame rate; with an
+  // empty upstream it usually just stops delivering data and the element keeps
+  // its last frame. `webrtcstats` still arrives with bitrate 0, so a frozen
+  // cumulative video counter is the same heavy lag as a buffer stall. Requiring
+  // fresh stats keeps a throttled/background tab or a dead stats channel from
+  // being mistaken for a stalled stream.
+  MEDIA_STALL_STATS_FRESH_MS: 10000,
   // Bandwidth probing downloads static same-origin assets only. It is not tied
   // to H.264/HEVC codec choice; codec handling is done by playback errors.
   BANDWIDTH_TEST_URLS: [
@@ -78,9 +85,11 @@ const DOWNGRADE_THRESHOLDS_KBPS = {
 
 const QUALITY_ORDER = ['bottom', 'economic', 'standard', 'high', 'original'];
 
-// A buffer stall is an emergency, not a bandwidth judgement: the current rung
-// cannot keep a picture right now, so drop straight to 360p, the rung a viewer
-// would pick to get the picture back. 360p itself still steps down to audio.
+// A stall is an emergency, not a bandwidth judgement: the current rung cannot
+// keep a picture right now, so drop straight to 360p, the rung a viewer would
+// pick to get the picture back. 360p itself still steps down to audio. Both the
+// buffer stall (1009/1010) and the "stream stopped delivering video" stall land
+// here, so heavy lag never stops halfway on a 720p rung that is also empty.
 const STALL_DOWNGRADE_QUALITY = 'economic';
 
 console.log(`[ABR] script loaded: ${CONFIG.SCRIPT_VERSION}`);
@@ -296,12 +305,13 @@ function getDowngradeTargetStreamName(profileOrIndex) {
     return CONFIG.DEFAULT_FALLBACK_STREAM;
 }
 
-// Heavy lag (a buffer stall past STALL_THRESHOLD_MS) lands on 360p directly:
-// 1440p/1080p/720p all go to the same safe rung instead of the judged landing,
-// because the picture has already stopped and waiting one more rung down is
-// wasted. 360p has nothing below it but audio-only, so it keeps the normal
-// one-step landing. If 360p is missing from the ladder, fall back to the
-// regular landing so a stall always changes the rung.
+// Heavy lag (a buffer stall past STALL_THRESHOLD_MS, or a stream that stopped
+// delivering video) lands on 360p directly: 1440p/1080p/720p all go to the same
+// safe rung instead of the judged landing, because the picture has already
+// stopped and waiting one more rung down is wasted. 360p has nothing below it
+// but audio-only, so it keeps the normal one-step landing. If 360p is missing
+// from the ladder, fall back to the regular landing so a stall always changes
+// the rung.
 function getStallDowngradeTarget(profileOrIndex) {
     const index = typeof profileOrIndex === 'number' ? profileOrIndex : getCurrentStreamIndex();
     const profile = index >= 0 ? STREAM_LADDER[index] : null;
@@ -737,6 +747,71 @@ function playerHasProgress(player) {
     return false;
 }
 
+// The SDK reports 1009/1010 (player waiting) only while it can compute a frame
+// rate. With an empty upstream it usually just stops delivering data and the
+// element keeps its last frame, so no buffer stall is ever reported. Stats do
+// keep arriving with bitrate 0, so a cumulative video counter that has not moved
+// for STALL_THRESHOLD_MS is the same heavy lag. Only the counters count: a stale
+// `bitrate` keeps repeating while nothing is being received.
+function recordVideoProgress(player, video) {
+    if (!player || !video) return;
+    // `webrtcstats.video` always carries the cumulative frame counters; some
+    // builds also carry bytesReceived.
+    const frames = Number.isFinite(Number(video.framesReceived))
+        ? Number(video.framesReceived)
+        : (Number.isFinite(Number(video.framesDecoded)) ? Number(video.framesDecoded) : NaN);
+    const bytes = video.bytesReceived === undefined || video.bytesReceived === null
+        ? NaN
+        : Number(video.bytesReceived);
+    if (!Number.isFinite(frames) && !Number.isFinite(bytes)) return;
+    const prevFrames = Number(player.__abrLastVideoFrames);
+    const prevBytes = Number(player.__abrLastVideoBytes);
+    const framesMoved = Number.isFinite(frames) && (!Number.isFinite(prevFrames) || frames > prevFrames);
+    const bytesMoved = Number.isFinite(bytes) && (!Number.isFinite(prevBytes) || bytes > prevBytes);
+    if (!framesMoved && !bytesMoved) return;
+    if (Number.isFinite(frames)) player.__abrLastVideoFrames = frames;
+    if (Number.isFinite(bytes)) player.__abrLastVideoBytes = bytes;
+    player.__abrLastVideoAt = Date.now();
+}
+
+function mediaStallMs(player) {
+    const last = player && Number(player.__abrLastVideoAt);
+    if (!last) return 0;
+    return Date.now() - last;
+}
+
+// A stream that painted once and then stopped delivering video is heavy lag even
+// when the SDK never sent 1009/1010. Drop to the safe rung (360p) immediately
+// instead of waiting for the SDK to exhaust its reconnect budget and report
+// -2004, which is what left auto mode sitting on a frozen 1440p/720p picture.
+function maybeDowngradeForMediaStall() {
+    if (!autoSelectActive || ABRState.isSwitching) return false;
+    const player = tcplayer;
+    if (!player || !player.__abrMediaSeen || !ABRState.currentStreamHasPlayed) return false;
+    if (player.__abrMediaStallHandled) return false;
+    if (isAudioOnlyStream(ABRState.currentStream, currentWebrtcUrl)) return false;
+    // A hidden tab throttles the stats interval; no new stats is not a stall.
+    try { if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return false; } catch (e) {}
+    try { if (typeof player.paused === 'function' && player.paused()) return false; } catch (e) {}
+    const lastStats = Number(player.__abrLastStatsAt) || 0;
+    if (!lastStats || Date.now() - lastStats > CONFIG.MEDIA_STALL_STATS_FRESH_MS) return false;
+    const stalledMs = mediaStallMs(player);
+    if (stalledMs < CONFIG.STALL_THRESHOLD_MS) return false;
+
+    const target = getStallDowngradeTarget();
+    if (!target || target === ABRState.currentStream) return false;
+
+    // One emergency downgrade per player instance: the landing rung takes over
+    // its own monitoring, and a retry of this rung does not loop the drop.
+    player.__abrMediaStallHandled = true;
+    console.warn(`[Stall] Heavy lag detected: no video data for ${stalledMs}ms (${ABRState.currentStream})`);
+    ABRState.lastStallTime = Date.now();
+    markNetworkIssue(`media stall ${stalledMs}ms`);
+    performDowngrade(`Stall > 5000ms (${stalledMs}ms no video data)`, false, 0, target, { emergency: true });
+    if (typeof ApiPostPlayLag === 'function') ApiPostPlayLag(currentWebrtcUrl, stalledMs);
+    return ABRState.isSwitching;
+}
+
 // playback was not running even though media arrived: ask the element to play
 // again instead of rebuilding the player.
 function forcePlayerPlayback(player) {
@@ -857,10 +932,19 @@ function armSwitchWatchdog(player, switchType, delayMs) {
             return;
         }
         // Manual behaviour for every other stall: the same rung has already been
-        // rebuilt once and still has not painted, so the ABR stops touching the
-        // ladder and leaves the outcome to the player's own error/result timer.
-        // Stepping down here used to walk 720p -> 360p -> audio on a link that
-        // was merely slow to start.
+        // rebuilt once and still has not painted. If the connection never
+        // delivered a single frame, this rung is not merely slow on this link:
+        // land on the safe rung (360p) the way a viewer would pick a lower
+        // quality, instead of leaving a frozen player to time out and report
+        // -2004. When media is already flowing, changing rung cannot help (the
+        // problem is the element/decoder), so the rung is left alone.
+        const stallTarget = playerHasMedia(player) ? null : getStallDowngradeTarget();
+        if (stallTarget && stallTarget !== target) {
+            ABRState.isSwitching = false;
+            console.warn(`[ABR] Switch to ${target} never delivered media within ${timeoutMs} ms; dropping to ${stallTarget}.`);
+            performDowngrade(reason, false, 0, stallTarget, { emergency: true });
+            return;
+        }
         console.warn(`[ABR] Switch to ${target} is not starting; leaving the rung as it is.`);
         ABRState.isSwitching = false;
     }, timeoutMs);
@@ -1237,7 +1321,11 @@ function retrySameRungAfterError(errCode) {
     return true;
 }
 
-function performDowngrade(reason, force = false, measuredKbps = 0, targetOverride = null) {
+// `targetOverride` lets the caller name the landing (a stall goes straight to
+// 360p); `options.emergency` skips the 50 s cooldown, because a picture that has
+// already stopped cannot wait for the switch that created the window. Bandwidth
+// and cooldown-driven downgrades keep the cooldown gate.
+function performDowngrade(reason, force = false, measuredKbps = 0, targetOverride = null, options = {}) {
     if (!autoSelectActive) return;
 
     let targetStream = CONFIG.DEFAULT_FALLBACK_STREAM;
@@ -1259,7 +1347,7 @@ function performDowngrade(reason, force = false, measuredKbps = 0, targetOverrid
         return;
     }
 
-    if (checkCooldown()) {
+    if (checkCooldown() && !options.emergency) {
         console.log(`[ABR] Downgrade ignored due to cooldown. Reason: ${reason}`);
         return;
     }
@@ -1459,6 +1547,15 @@ function attachPlayer(options) {
   if (typeof armPlayResultTimer === 'function') armPlayResultTimer();
   const player = tcplayer;
   const attachAt = Date.now();
+  // Media-stall bookkeeping for this player instance (see
+  // maybeDowngradeForMediaStall): `__abrLastVideoAt` only moves when the
+  // cumulative counters prove new frames arrived.
+  player.__abrMediaSeen = false;
+  player.__abrMediaStallHandled = false;
+  player.__abrLastStatsAt = 0;
+  player.__abrLastVideoAt = 0;
+  player.__abrLastVideoBytes = 0;
+  player.__abrLastVideoFrames = 0;
   armSwitchWatchdog(player);
   // A freshly attached player (initial start or an ABR switch) owns the link
   // for the next few seconds; keep the bandwidth probe out of it.
@@ -1517,6 +1614,7 @@ function attachPlayer(options) {
     if (tcplayer !== player) return;
     try {
       const data = event.data;
+      player.__abrLastStatsAt = Date.now();
       if (!player.__abrFirstStatsAt) {
         player.__abrFirstStatsAt = Date.now();
         const audioActive = hasActiveAudioStats(data && data.audio);
@@ -1533,6 +1631,9 @@ function attachPlayer(options) {
         const frames = Number(data.video.framesReceived) || 0;
         const bitrate = Number(data.video.bitrate) || 0;
         if (bytes > 0 || frames > 0 || bitrate > 0) player.__abrMediaSeen = true;
+        // Liveness for the media-stall check: only the cumulative counters prove
+        // frames are still arriving.
+        recordVideoProgress(player, data.video);
       }
       if (hasActiveAudioStats(data && data.audio)) {
           ABRState.lastErrorCode = null;
@@ -1698,6 +1799,11 @@ function startMonitorLoop() {
         if (!tcplayer || !autoSelectActive || !ABRState.currentStream) return;
 
         if (ABRState.isSwitching) return;
+
+        // Heavy lag first: it is an emergency and must not wait for the switch
+        // cooldown or a probe. A stream that stopped delivering video lands on
+        // 360p here even when the SDK never reported a buffer stall.
+        if (maybeDowngradeForMediaStall()) return;
 
         const audioOnly = isAudioOnlyStream(ABRState.currentStream, currentWebrtcUrl);
         if (!audioOnly && checkCooldown()) {

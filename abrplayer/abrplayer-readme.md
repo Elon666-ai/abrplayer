@@ -258,7 +258,7 @@ GET /api/play/txUrl?stream=demo1-fwh_standard_hevc
 
 ```javascript
 const CONFIG = {
-  SCRIPT_VERSION: 'v1.0.31',
+  SCRIPT_VERSION: 'v1.0.32',
   ABR_SWITCH_COOLDOWN_MS: 50000,
   MONITOR_INTERVAL_MS: 2000,
   UPGRADE_PROBE_INTERVAL_MS: 12000,
@@ -279,7 +279,8 @@ const CONFIG = {
   HEVC_BACKOFF_MS: 300000,
   NETWORK_ERROR_GRACE_MS: 60000,
   BITRATE_DOWN_FACTOR: 0.6,
-  STALL_THRESHOLD_MS: 5000
+  STALL_THRESHOLD_MS: 5000,
+  MEDIA_STALL_STATS_FRESH_MS: 10000
 };
 ```
 
@@ -320,7 +321,8 @@ audio → 360p 的门槛仍是 1000 kbps。之前 Slow 4G（真实约 1.2 Mbps�
 探针只决定“要不要降”，不决定降到哪一档。1440p/1080p 的降级跨 2 档，
 按 `SEVERE_DOWNGRADE_CONFIRM_COUNT = 1` 执行；720p/360p 的降级跨 1 档，
 需要 `DOWNGRADE_CONFIRM_COUNT = 3` 个连续样本。卡顿触发的降级**不走**这套落点：
-auto 模式下 Heavy lag 直接落到 360p（见下文 v1.0.31）。
+auto 模式下 Heavy lag 直接落到 360p（v1.0.31，v1.0.32 起还包括 SDK 没报卡顿事件、
+只是视频帧不再增长的情况）。
 
 致命播放错误也复用同一套固定落点（v1.0.25）：15 s 观察期内回到升级前的档位，
 否则按 1440p→720p、1080p→360p、720p→360p 下降，只有 360p 才会落到 audio-only，
@@ -332,6 +334,13 @@ auto 模式下 Heavy lag 直接落到 360p（见下文 v1.0.31）。
 再等 10 s。连续两个窗口都没起播时，只有升档会回滚到升级前的档位；降级/回退不再
 继续向下换档，而是停掉看门狗、把结果交给播放器自己的错误/结果计时器。audio 切流
 超时则转为 8 s 重连（最多 2 次）。
+
+切流两窗都没有媒体（v1.0.32）：降级/回退如果连续两个观察窗内 `webrtcstats` 一帧视频
+都没报过（`playerHasMedia()` 为假），说明这一档在当前链路根本拉不到数据，看门狗按卡顿
+落点**直接降到 360p**（`performDowngrade(..., { emergency: true })`，不受 50 s 冷却
+限制），日志为 `[ABR] Switch to X never delivered media within N ms; dropping to Y.`，
+而不是留一个冻住的画面等 main.js 的 30 s 播放结果超时和 `-2004`。如果连接已经在出媒体、
+只是没起播（暂停/解码/元素状态问题），换档帮不上忙，仍按上面的方式停手。
 
 切流静默窗（v1.0.27）：切流开始、切流起播、播放器报错都会把
 `ABRState.probeQuietUntil` 设为 `now + SWITCH_PROBE_QUIET_MS`（8 s），窗口内
@@ -368,6 +377,18 @@ SDK 重连预算与 `-2004`（v1.0.30）：`-2004` 是 TXLivePlayer 的 `PLAY_ER
 卡顿都是同一落点，不再按「1440p→720p、1080p→360p」各降一档；只有 360p 自身卡顿时
 才按固定落点落到 audio-only，视频档不会直接跳 audio。卡顿降档仍受 50 s 冷却与
 `isSwitching` 限制；升级观察期内发生卡顿仍记一次升档失败并进入退避。手动档不受影响。
+
+上游没有数据时的卡顿（v1.0.32）：SDK 只有在能算出帧率时才发 `1009`/`1010`。上游
+`stream-empty` 时画面停在最后一帧，`webrtcstats` 仍每秒上报、但 `video.bitrate` 为 0，
+SDK 要连续 10 个零码率样本才发 `1006` 并自行重连，于是既没有卡顿事件，也没有 `-2004`
+之前的降档，auto 模式会一直停在冻结的 1440p/720p 上（用户日志里是约 33 s 后开始每 10 s
+一次的 `1005`/`1006`，画面不动）。v1.0.32 用**累计帧计数**补上这条路径：
+`framesReceived`（缺失时退回 `framesDecoded`）连续 `STALL_THRESHOLD_MS` 不增长，且页面
+可见、播放器未暂停、stats 仍在 `MEDIA_STALL_STATS_FRESH_MS`（10 s）内上报、该实例已经
+出过画、当前不是 audio-only 时，由 `maybeDowngradeForMediaStall()` 按同一落点**直接降到
+360p**，日志为 `[Stall] Heavy lag detected: no video data for Nms (...)`。这条路径
+**不受 50 s 冷却限制**（`performDowngrade(..., { emergency: true })`）：画面已经停了，
+等冷却结束只会先等到 `-2004`。每个播放器实例只降一次，避免降档请求被忽略时每 2 s 重试。
 
 目标地址对比（v1.0.30）：`safeSwitchToStream()` 打印 `[Switch] target URL: ...`，手动
 `startLevelStream()` 打印 `[Init] target URL: ...`；`describePlaybackUrlForLog()` 只把
