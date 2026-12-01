@@ -258,13 +258,14 @@ GET /api/play/txUrl?stream=demo1-fwh_standard_hevc
 
 ```javascript
 const CONFIG = {
-  SCRIPT_VERSION: 'v1.0.23',
+  SCRIPT_VERSION: 'v1.0.24',
   ABR_SWITCH_COOLDOWN_MS: 50000,
   MONITOR_INTERVAL_MS: 2000,
   UPGRADE_PROBE_INTERVAL_MS: 12000,
   AUDIO_ONLY_RECONNECT_DELAY_MS: 8000,
   AUDIO_ONLY_RECONNECT_MAX_ATTEMPTS: 2,
   UPGRADE_CONFIRM_COUNT: 1,
+  PROBE_SUDDEN_DROP_RATIO: 0.4,
   AUDIO_ONLY_UPGRADE_CONFIRM_COUNT: 2,
   AUDIO_ONLY_UPGRADE_MIN_DWELL_MS: 15000,
   DOWNGRADE_CONFIRM_COUNT: 3,
@@ -282,7 +283,7 @@ const CONFIG = {
 
 ```javascript
 const UPGRADE_THRESHOLDS_KBPS = {
-  bottom: 700,
+  bottom: 1000,
   economic: 1200,
   standard: 2500,
   high: 3500
@@ -302,14 +303,20 @@ const DOWNGRADE_THRESHOLDS_KBPS = {
 升档 90 s / 180 s / 600 s（按连续失败次数递增）；视频档或 audio-only 稳定播放
 60 s 后清零，避免 3G 阶段的失败在切到 4G 后继续禁升。
 
-audio → 360p 的阈值是 700 kbps（360p 标称 400 kbps，约 1.75 倍余量）：既能挡住
-3G（约 200 kbps），又能让 Slow 4G（实测约 780 kbps）回到 360p。阈值过高会让
-Slow 4G 永远停在 audio-only。
+audio → 360p 的门槛仍是 1000 kbps。之前 Slow 4G（真实约 1.2 Mbps）读出来只有
+785 kbps，是**探针测量偏低**：`utils.js` 的 `probeBandwidth()` 从 `fetch` 发起前
+开始计时，把 DNS/TCP/TLS/TTFB 都算进了分母。v1.0.24 改为只统计后半段传输
+（120 KB 中的后 60 KB），不再计入建连/RTT 和慢启动，读数更接近真实吞吐；
+门槛表本身没有改。
+
+切网/换基站时第一个探针常常突然塌陷（例如 3313 → 787）。这类样本不计入降档确认
+（`PROBE_SUDDEN_DROP_RATIO = 0.4`，低于上一样本 40% 视为瞬态），下一个仍在低水平
+的样本才从 x1 开始计数。否则单个坏样本就能让 1080p 直接掉到 360p。
 
 降级落点固定：1440p → 720p、1080p → 360p 跳一档；
 720p → 360p 只降一档（视频档不直接跳 audio）；360p → audio 再降一档。
 探针只决定“要不要降”，不决定降到哪一档。1440p/1080p 的降级跨 2 档，
-按 `SEVERE_DOWNGRADE_CONFIRM_COUNT = 1` 立即执行；720p/360p 的降级跨 1 档，
+按 `SEVERE_DOWNGRADE_CONFIRM_COUNT = 1` 执行；720p/360p 的降级跨 1 档，
 需要 `DOWNGRADE_CONFIRM_COUNT = 3` 个连续样本。卡顿触发的降级用同样落点。
 
 切流超时：ABR 自己的切流若 15 s 内没有收到 `playing`，会按固定落点再降一档
@@ -391,7 +398,9 @@ ppcdn 的控制通道（`/ws/control?session_id=...`）和 WHEP 会话绑定在�
 NIOES8001.jpeg
 ```
 
-当前实现最多读取 120 KB，最多等待 5 秒，返回单位为 kbps。测速不可用或结果为 0 时保持当前流并记录网络异常日志，不强制切到 audio。
+当前实现最多读取 120 KB，最多等待 5 秒，返回单位为 kbps。吞吐只统计后半段
+（收到 60 KB 之后），不计入建连/RTT 和 TCP 慢启动。测速不可用或结果为 0 时保持
+当前流并记录网络异常日志，不强制切到 audio。
 
 ## 播放与切流
 

@@ -371,14 +371,25 @@ async function getWebrtcUrlForLevel(level) {
  * @returns {number} kbps (失败返回 0)
  */
 async function probeBandwidth(url) {
+    // Measure the second half of the download, not the whole request: the
+    // total includes DNS/TCP/TLS/TTFB (RTT) and TCP slow start, which used to
+    // make a ~6 Mbps link read like 3 Mbps and a ~1.2 Mbps link read like
+    // 0.78 Mbps. The ABR thresholds compare against this number, so the bias
+    // both blocked upgrades and triggered needless downgrades.
+    const TARGET_BYTES = 122880; // 120KB
+    const MID_BYTES = TARGET_BYTES / 2;
     let received = 0;
-    
+    let firstByteAt = 0;
+    let midAt = 0;
+    let midBytes = 0;
+    let endAt = 0;
+
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 5000);
-    let startTime = performance.now();
+    const startedAt = performance.now();
     try {
-        const response = await fetch(url, { 
-            method: 'GET', 
+        const response = await fetch(url, {
+            method: 'GET',
             signal: controller.signal,
             cache: 'no-store'
         });
@@ -389,28 +400,48 @@ async function probeBandwidth(url) {
         const reader = response.body.getReader();
         while(true) {
             const {done, value} = await reader.read();
-            if (done) break;
+            const now = performance.now();
+            if (done) {
+                endAt = now;
+                break;
+            }
+            if (!firstByteAt) firstByteAt = now;
             received += value.length;
-            if (received >= 122880) { // 120KB
+            if (!midAt && received >= MID_BYTES) {
+                midAt = now;
+                midBytes = received;
+            }
+            if (received >= TARGET_BYTES) {
+                endAt = now;
                 controller.abort();
                 break;
             }
         }
     } catch(e) {
-        if (received < 1024) { 
+        if (received < 1024) {
             if (e.name !== 'AbortError') {
                 console.warn(`[BW] probe failed: ${e.message}.`);
             }
             clearTimeout(timeoutId);
-            return null; 
+            return null;
         }
+        endAt = performance.now();
     }
-    
-    clearTimeout(timeoutId);
-    const elapsed = performance.now() - startTime;
-    if (elapsed <= 0 || received <= 0) return null;
 
-    return (received*8/elapsed).toFixed(1);
+    clearTimeout(timeoutId);
+    if (!endAt) endAt = performance.now();
+    const fromTime = midAt || firstByteAt || startedAt;
+    const fromBytes = midAt ? midBytes : 0;
+    const span = endAt - fromTime;
+    const bytes = received - fromBytes;
+    if (span > 0 && bytes > 0) return (bytes*8/span).toFixed(1);
+
+    // Body smaller than the midpoint, or everything arrived in one chunk.
+    let fallbackFrom = firstByteAt || startedAt;
+    if (endAt - fallbackFrom <= 0) fallbackFrom = startedAt;
+    const fallbackSpan = endAt - fallbackFrom;
+    if (fallbackSpan <= 0 || received <= 0) return null;
+    return (received*8/fallbackSpan).toFixed(1);
 }
 
 /* ------------------------

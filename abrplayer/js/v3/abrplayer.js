@@ -1,6 +1,6 @@
 const CONFIG = {
   DEBUG: true,
-  SCRIPT_VERSION: 'v1.0.23',
+  SCRIPT_VERSION: 'v1.0.24',
   ABR_SWITCH_COOLDOWN_MS: 50000,
   MONITOR_INTERVAL_MS: 2000,
   UPGRADE_PROBE_INTERVAL_MS: 12000,
@@ -12,6 +12,10 @@ const CONFIG = {
   AUDIO_ONLY_RECONNECT_DELAY_MS: 8000,
   AUDIO_ONLY_RECONNECT_MAX_ATTEMPTS: 2,
   UPGRADE_CONFIRM_COUNT: 1,
+  // A single probe that collapses versus the previous one is normally the
+  // handover/first-second of a network change, not a new steady state. Such a
+  // sample is not counted toward a downgrade until the next probe confirms it.
+  PROBE_SUDDEN_DROP_RATIO: 0.4,
   // Audio-only is the last rung, so leaving it is deliberately slow: stay for a
   // while, then require more than one good probe. Otherwise a single optimistic
   // probe flips audio -> 360p -> -2004 -> audio in a loop.
@@ -45,10 +49,7 @@ const CONFIG = {
 // STREAM_PROFILE_TEMPLATE) and well above that rung's downgrade threshold, so a
 // link that just dropped cannot immediately climb back.
 const UPGRADE_THRESHOLDS_KBPS = {
-  // 360p streams at ~400 kbps nominal, so 700 kbps is enough headroom while
-  // still refusing a 3G-sized link (~200 kbps). A flat 1000 kbps kept Slow 4G
-  // (~780 kbps) pinned on audio-only forever.
-  bottom: 700,
+  bottom: 1000,
   economic: 1200,
   standard: 2500,
   high: 3500
@@ -689,7 +690,7 @@ function scheduleAudioOnlyReconnect(reason) {
     }, CONFIG.AUDIO_ONLY_RECONNECT_DELAY_MS);
 }
 
-function maybeDowngradeByBandwidth(kbps, source) {
+function maybeDowngradeByBandwidth(kbps, source, previousKbps = 0) {
     const currentIndex = getCurrentStreamIndex();
     if (currentIndex <= 0) {
         ABRState.consecutiveProbeLowCount = 0;
@@ -707,6 +708,16 @@ function maybeDowngradeByBandwidth(kbps, source) {
         const confirmCount = targetRank >= 0 && targetRank <= currentRank - 2
             ? CONFIG.SEVERE_DOWNGRADE_CONFIRM_COUNT
             : CONFIG.DOWNGRADE_CONFIRM_COUNT;
+        // A network handover often produces one collapsed probe before the new
+        // link settles. Do not let that single sample drop a rung; the next
+        // sample at the same level starts (and confirms) the downgrade.
+        if (previousKbps > 0
+            && kbps < previousKbps * CONFIG.PROBE_SUDDEN_DROP_RATIO
+            && ABRState.consecutiveProbeLowCount === 0) {
+            ABRState.consecutiveProbeLowTarget = null;
+            console.log(`[ABR] Ignoring sudden drop ${kbps} kbps (previous ${previousKbps} kbps); waiting for the next probe to confirm.`);
+            return false;
+        }
         if (ABRState.consecutiveProbeLowTarget !== targetStream) {
             ABRState.consecutiveProbeLowCount = 0;
             ABRState.consecutiveProbeLowTarget = targetStream;
@@ -919,6 +930,7 @@ async function maybeProbeAndUpgrade() {
     if (now - ABRState.lastProbeTime < CONFIG.UPGRADE_PROBE_INTERVAL_MS) return;
 
     let kbps = null;
+    const previousKbps = ABRState.probedBandwidthKbps;
     ABRState.probeInFlight = true;
     try {
         kbps = await probeAvailableBandwidth();
@@ -933,7 +945,7 @@ async function maybeProbeAndUpgrade() {
         return;
     }
 
-    if (maybeDowngradeByBandwidth(kbps, 'bandwidth probe')) {
+    if (maybeDowngradeByBandwidth(kbps, 'bandwidth probe', previousKbps)) {
         return;
     }
 

@@ -1,6 +1,6 @@
 # Tencent 线路 ABR 切换算法（当前实现）
 
-> 适用代码：`abrplayer/js/v3/abrplayer.js`（`SCRIPT_VERSION = v1.0.23`）、
+> 适用代码：`abrplayer/js/v3/abrplayer.js`（`SCRIPT_VERSION = v1.0.24`）、
 > `abrplayer/js/v3/main.js` 的起播/选档部分，对应提交 `9e99a59`。
 >
 > 本文以代码为准。改动阈值、确认次数或决策顺序后，请同步更新本文和
@@ -33,7 +33,7 @@
 
 ### 2.1 逻辑档位
 
-`STREAM_PROFILE_TEMPLATE`（`abrplayer.js:72`）定义五个逻辑档，
+`STREAM_PROFILE_TEMPLATE`（`abrplayer.js:73`）定义五个逻辑档，
 `QUALITY_ORDER = ['bottom', 'economic', 'standard', 'high', 'original']`。
 
 | rank | key | 流名（`{base}`=`demo1-fwh` 为例） | 标称码率 | 画质 |
@@ -88,6 +88,7 @@
 | `BANDWIDTH_LOG_INTERVAL_MS` | 60000 | `[BW]` 结果日志节流 |
 | `ABR_PROBE_LOG_INTERVAL_MS` | 60000 | `[ABR]` 进度日志节流（`DOWNGRADE/UPGRADE triggered` 不受限） |
 | `UPGRADE_CONFIRM_COUNT` | 1 | 升档所需样本数 |
+| `PROBE_SUDDEN_DROP_RATIO` | 0.4 | 新样本低于上一样本的 40% 时视为切网瞬态，不计入降档确认（见 §6.3） |
 | `AUDIO_ONLY_UPGRADE_CONFIRM_COUNT` | 2 | 从 audio-only 升回视频所需的连续好样本数 |
 | `AUDIO_ONLY_UPGRADE_MIN_DWELL_MS` | 15000 | 进入 audio-only 后至少停留多久才考虑升档 |
 | `DOWNGRADE_CONFIRM_COUNT` | 3 | 跨 1 档降级（360p→audio）所需连续样本数 |
@@ -110,7 +111,7 @@
 
 ```js
 const UPGRADE_THRESHOLDS_KBPS = {   // 当前档 → 下一档 需要达到
-  bottom: 700,      // 360p 标称 400 kbps；700 留约 1.75 倍余量
+  bottom: 1000,
   economic: 1200,
   standard: 2500,
   high: 3500
@@ -161,7 +162,7 @@ const DOWNGRADE_THRESHOLDS_KBPS = { // 当前档 低于该值才考虑降档
 ### 4.1 起播档位记忆
 
 相关函数：`savedAbrStartQuality()` / `rememberAbrPlaybackQuality()`
-（`abrplayer.js:220-232`）。
+（`abrplayer.js:221-233`）。
 
 - cookie：`phil_abr_restart_quality`，有效期 30 天。
 - 只有 ABR 自己的切流（`safeSwitchToStream()`）会写入，且只写
@@ -196,7 +197,7 @@ const DOWNGRADE_THRESHOLDS_KBPS = { // 当前档 低于该值才考虑降档
 
 ### 5.1 监控循环
 
-`startMonitorLoop()`（`abrplayer.js:1355`）每 2 s 执行一次：
+`startMonitorLoop()`（`abrplayer.js:1367`）每 2 s 执行一次：
 
 ```text
 if (!tcplayer || !autoSelectActive || !currentStream) return
@@ -205,7 +206,7 @@ if (!audioOnly && checkCooldown()) { resetAbrCounters(); return }
 await maybeProbeAndUpgrade()
 ```
 
-### 5.2 `maybeProbeAndUpgrade()`（`abrplayer.js:893`）
+### 5.2 `maybeProbeAndUpgrade()`（`abrplayer.js:904`）
 
 ```text
 if (!autoSelectActive || isSwitching || probeInFlight) return
@@ -216,10 +217,11 @@ if (now < zeroBandwidthBackoffUntil) return       // 当前永不成立
 if (audioOnly && now < upgradeBackoffUntil) return    // audio 档无更低的档，退避期内不探针
 if (audioOnly && now - audioOnlySince < 15000) return // 刚从视频掉下来的 dwell
 if (now - lastProbeTime < 12000) return
+previousKbps = probedBandwidthKbps
 kbps = await probeAvailableBandwidth()
 if (!kbps) return                                  // 探针失败：保持当前档
 if (!audioOnly && checkCooldown()) return          // 探针期间可能进入冷却
-if (maybeDowngradeByBandwidth(kbps)) return        // 先降档（退避期内照样降）
+if (maybeDowngradeByBandwidth(kbps, previousKbps)) return  // 先降档（退避期内照样降）
 if (now < upgradeBackoffUntil) return              // 升档退避：只挡升档
 升档判定（见 §7）
 ```
@@ -238,23 +240,28 @@ url       = 同源 NIOES8001.jpeg?_probe=<timestamp>
 cache     = 'no-store'
 上限       = 122880 B（120 KB）
 超时       = 5000 ms（AbortController）
-计时       = performance.now()，在 fetch 发起之前开始
-结果       = received * 8 / elapsed（kbps）
+计时       = 收到第 60 KB 起，到收满 120 KB 止（只取后半段）
+结果       = 后半段字节 * 8 / 后半段耗时（kbps）
 失败       = 读到 <1024 B 且异常 → null；否则按已收字节计
 ```
 
 影响读数的细节：
 
-1. **计时包含首字节之前的 RTT**（DNS/TCP/HTTP 往返），不是纯吞吐；
-2. 探针与正在播放的 720p 共用同一条受限链路，读数是**残余带宽**；
-3. 120 KB 在 500 kbps 链路上理论就要 1.9 s，加 RTT 后读数上限约 350–420 kbps；
-4. 只测一次，没有重复/取中位数。
+1. **v1.0.24 起不再把建连/RTT 算进吞吐**：以前计时从 `fetch` 之前开始，
+   DNS/TCP/TLS/TTFB 全在分母里，一条 6 Mbps 的链路会读成 3 Mbps、一条
+   1.2 Mbps 的链路会读成 0.78 Mbps；
+2. 只取后半段，同时跳过 TCP 慢启动；
+3. 探针与正在播放的流共用同一条链路，读数仍是**残余带宽**；
+4. 只测一次，没有重复/取中位数；单样本仍有方差，由 §6.3 的瞬态过滤兜底。
 
-`probeAvailableBandwidth()`（`abrplayer.js:731`）成功时更新
+`probeAvailableBandwidth()`（`abrplayer.js:742`）成功时更新
 `probedBandwidthKbps`、`lastProbeTime`；失败时也会更新 `lastProbeTime`，
 因此下一次尝试仍在 12 s 后（所谓 0 kbps 退避当前未启用）。
 
-### 5.4 健康门 `playbackHealthyForUpgrade()`（`abrplayer.js:885`）
+同样的链路，v1.0.24 的读数会比旧版**偏高**（尤其高带宽、高 RTT 的链路）。
+阈值仍按原表校准；升/降档是否合适要以新日志为准。
+
+### 5.4 健康门 `playbackHealthyForUpgrade()`（`abrplayer.js:896`）
 
 返回 `false`（即**本次不跑探针**）的条件：
 
@@ -269,16 +276,18 @@ audio-only 会跳过卡顿/错误两条检查，因此从 audio 恢复视频比�
 
 ### 6.1 触发条件
 
-`maybeDowngradeByBandwidth()`（`abrplayer.js:692`）：
+`maybeDowngradeByBandwidth()`（`abrplayer.js:693`）：
 
 - 当前档是 `bottom` → 不降；
 - 当前档阈值 `DOWNGRADE_THRESHOLDS_KBPS[currentKey]` 存在且 `kbps < 阈值`；
-- 计算出的目标档必须**低于**当前档。
+- 计算出的目标档必须**低于**当前档；
+- 若本样本相对上一样本突然塌陷（`kbps < 上一样本 × 0.4`），视为切网瞬态，
+  不计入确认（见 §6.3）。
 
 ### 6.2 目标选择（跳一档；720p 只降一档）
 
-`selectDowngradeStreamForCurrent()`（`abrplayer.js:381`）→
-`getDowngradeTargetStreamName()`（`abrplayer.js:248`）：
+`selectDowngradeStreamForCurrent()`（`abrplayer.js:382`）→
+`getDowngradeTargetStreamName()`（`abrplayer.js:249`）：
 
 | 当前档 | 降级目标 | 跨度 |
 | --- | --- | --- |
@@ -308,8 +317,18 @@ confirmCount = (gap >= 2) ? 1 : 3
 - **目标流改变则计数清零**（`consecutiveProbeLowTarget`）；
 - 达到确认次数才调用 `performDowngrade(..., measuredKbps)`。
 
-1440p → 720p、1080p → 360p 跨 2 档，1 个样本立即执行；
-720p → 360p、360p → audio 跨 1 档，需要 3 个连续同目标样本（约 24–36 s）。
+切网/换基站会先给出一个塌陷样本（例如 3313 → 787.8）。这类样本不计入确认：
+
+```text
+if (上一样本 P > 0 && 本样本 K < P * 0.4 && 当前无正在确认的低带宽样本)
+    记录 "Ignoring sudden drop K kbps (previous P kbps)"，本样本不计
+```
+
+下一个仍在低水平的样本才开始 x1。代价是最坏情况多等一个 12 s 探针周期；
+好处是单个坏样本不会让 1080p 直接掉到 360p。
+
+于是跨 2 档实际需要“塌陷样本 + 1 个确认样本”（约 12 s 后降档），
+跨 1 档需要“塌陷样本 + 3 个确认样本”（约 36–48 s）。
 
 日志（进度日志受 60 s 节流，最终触发日志不受限）：
 
@@ -318,7 +337,7 @@ confirmCount = (gap >= 2) ? 1 : 3
 [ABR] DOWNGRADE triggered! Reason: ... demo1-fwh_standard -> demo1-fwh_economic
 ```
 
-### 6.4 执行 `performDowngrade()`（`abrplayer.js:980`）
+### 6.4 执行 `performDowngrade()`（`abrplayer.js:992`）
 
 ```text
 if (!autoSelectActive) return
@@ -355,7 +374,7 @@ else target = getDowngradeTargetStreamName(currentIndex)                        
 
 ## 7. 升档
 
-`performUpgrade()`（`abrplayer.js:1034`），由 `maybeProbeAndUpgrade()` 在降档判定
+`performUpgrade()`（`abrplayer.js:1046`），由 `maybeProbeAndUpgrade()` 在降档判定
 返回 false 后调用。
 
 条件：
@@ -373,27 +392,27 @@ else target = getDowngradeTargetStreamName(currentIndex)                        
 
 | 当前 | 需要 | 目标 |
 | --- | --- | --- |
-| bottom（audio） | ≥ 700 | economic（360p） |
+| bottom（audio） | ≥ 1000 | economic（360p） |
 | economic（360p） | ≥ 1200 | standard（720p） |
 | standard（720p） | ≥ 2500 | high（1080p） |
 | high（1080p） | ≥ 3500 | original（1440p） |
 
-底部阈值是这次修复的重点。360p 的标称码率是 400 kbps（§2.1），所以
-audio → 360p 用 **700 kbps**（约 1.75 倍余量）：
+v1.0.24 没有动这张表。之前 audio → 360p 看起来被 1000 kbps 卡住，是因为探针
+把建连/RTT 算进了分母（§5.3）：同一条 Slow 4G 链路真实约 1.2 Mbps，旧探针只
+读出 785 kbps。现在修的是测量本身：
 
-- v1.0.21 的 300 kbps 太低，弱链路也会被拉回 360p，配合 `-2004` 形成抖动；
-- v1.0.22 的 1000 kbps 又太高：Slow 4G 实测约 780 kbps，会永远停在 audio-only；
-- 700 kbps 让 Slow 4G 能回到 360p，3G（约 200 kbps）仍被挡住；§7.2 的失败退避
-  负责兜住“能升但建不起来”的情况。
+- 3G（真实约 250–400 kbps）依旧升不上去；
+- Slow 4G 现在能读到 1 Mbps 以上，按原门槛回到 360p；
+- 读数整体偏高后，个别档位若升得过急，由 §7.2 的退避和 §8.5 的看门狗回退。
 
 日志：
 
 ```text
 [ABR] Upgrade probe good x1/1: 3338.2 >= 2500 kbps
 [ABR] UPGRADE triggered! Reason: probe bandwidth stable: 3338.2 >= 2500 kbps. ..._standard -> ..._high
-[ABR] Upgrade probe good x2/2: 786.3 >= 700 kbps             // 从 audio-only 升档需要 2 个样本
-[ABR] Upgrade probe not enough: 220.4 < 700 kbps             // 不足时
-[ABR] Upgrade paused until ...2026-... after 1 failure(s).   // 退避期内
+[ABR] Upgrade probe good x2/2: 1400 >= 1000 kbps            // 从 audio-only 升档需要 2 个样本
+[ABR] Upgrade probe not enough: 785.5 < 1000 kbps           // 不足时
+[ABR] Upgrade paused until ...2026-... after 1 failure(s).  // 退避期内
 ```
 
 ### 7.1 audio-only 的升档门
@@ -433,7 +452,7 @@ audio → 360p 用 **700 kbps**（约 1.75 倍余量）：
 
 ### 8.1 卡顿
 
-`attachPlayer()` 注册 TCPlayer `debug` 事件（`abrplayer.js:1211`）：
+`attachPlayer()` 注册 TCPlayer `debug` 事件（`abrplayer.js:1223`）：
 
 - `code 1009` 记录开始时间，`code 1010` 计算缓冲时长；
 - `> STALL_THRESHOLD_MS (5000)`：
@@ -448,7 +467,7 @@ audio → 360p 用 **700 kbps**（约 1.75 倍余量）：
 
 `isFatalPlayerError()`：`[14, 1001, 1002, -2001, -2004, -2005]`。
 
-处理顺序（`error` 事件，`abrplayer.js:1295`）：
+处理顺序（`error` 事件，`abrplayer.js:1307`）：
 
 1. 记录 `lastErrorTime` / `lastErrorCode`；
 2. 若当前是 audio-only：
@@ -466,7 +485,7 @@ audio → 360p 用 **700 kbps**（约 1.75 倍余量）：
 ### 8.3 audio-only 重连
 
 audio-only 是最后一档，播放器若在 audio-only 上致命错误（如 `-2004`），不会
-再降档，所以错误处理会调用 `scheduleAudioOnlyReconnect()`（`abrplayer.js:670`）
+再降档，所以错误处理会调用 `scheduleAudioOnlyReconnect()`（`abrplayer.js:671`）
 安排 8 s 后重连，最多 2 次：
 
 ```text
@@ -494,7 +513,7 @@ audio-only 是最后一档，播放器若在 audio-only 上致命错误（如 `-
 
 ### 8.5 切流起播看门狗
 
-`armSwitchWatchdog()`（`abrplayer.js:642`）只对 ABR 自己的切流
+`armSwitchWatchdog()`（`abrplayer.js:643`）只对 ABR 自己的切流
 （`upgrade` / `downgrade` / `legacy_fallback` / `hevc_fallback` / `audio_retry`）生效，
 手动切台不设看门狗。
 
@@ -548,7 +567,7 @@ audio-only 是最后一档，播放器若在 audio-only 上致命错误（如 `-
 
 | 当前 | 需要 | 目标 |
 | --- | --- | --- |
-| bottom（audio） | ≥ 700 | economic（360p） |
+| bottom（audio） | ≥ 1000 | economic（360p） |
 | economic（360p） | ≥ 1200 | standard（720p） |
 | standard（720p） | ≥ 2500 | high（1080p） |
 | high（1080p） | ≥ 3500 | original（1440p） |
@@ -559,6 +578,7 @@ audio-only 是最后一档，播放器若在 audio-only 上致命错误（如 `-
 - 720p 在 219 kbps（或卡顿）下落到 360p，不会直接 audio；只有 360p 继续
   触发降档才进 audio；
 - 720p → 360p、360p → audio 都只跨一档，需要 3 个连续样本；
+- 切网时单个塌陷样本不计入降档确认（§6.3）；
 - 从 audio 升回视频需要停留 15 s 且 2 个达标样本；
 - 升档只升一档，且要健康、不在冷却/退避期。
 
@@ -569,6 +589,7 @@ audio-only 是最后一档，播放器若在 audio-only 上致命错误（如 `-
 | `[Init] selected ... restartQuality=...` | `startSiteAbr()` 选定起播档 |
 | `[BW] Available bandwidth probe result: N kbps` | 探针成功（60 s 节流） |
 | `[ABR] Downgrade probe low xN/M: ...` | 低带宽样本累计（60 s 节流） |
+| `[ABR] Ignoring sudden drop K kbps (previous P kbps)` | 切网瞬态样本，不计入降档确认 |
 | `[ABR] DOWNGRADE triggered! ...` | 达到确认次数，执行降档 |
 | `[ABR] Downgrade ignored due to cooldown` | 卡顿/探针降档撞上 50 s 冷却 |
 | `[ABR] Upgrade probe good xN/1` / `not enough` | 升档样本结果（60 s 节流） |
@@ -628,18 +649,20 @@ v1.0.20 起 720p 只降到 360p，同一场景预期为：
 - 降档阈值是硬边界：360p 低于 250 kbps、720p 低于 500 kbps 就触发降级。
   219 kbps 同时低于这两条线，所以从 720p 起播时一读到 219 就会进入
   “720p → 360p”的降级确认，而不是直接 audio。
-- Chrome Slow 3G 预设本身约 500 kbps / 400 ms RTT，探针理论读数上限约
-  350–420 kbps，距 500 只有 80–150 kbps 余量；视频在下载或刚卡完时很容易读到
-  500 以下，720p 会很快开始降 360p。
+- Chrome Slow 3G 预设约 500 kbps / 400 ms RTT。旧探针把 RTT 算进分母，在这条
+  链路上只能读 350–420 kbps，720p 很容易被判为低于 500；v1.0.24 只统计后半段
+  传输，同一条链路的读数接近真实值，降档不再被 RTT 放大。
 - 720p → 360p 跨 1 档，需要 3 个连续样本；低带宽下每个样本间隔 ≥12 s，
   所以从读数偏低到真正切到 360p 约 24–36 s。
 
 ### 12.2 探针测量偏差
 
-- 从 `fetch` 发起前开始计时，包含 RTT，低带宽下会低估吞吐；
+- v1.0.24 起只统计后半段（60 KB → 120 KB），不包含建连/RTT 与 TCP 慢启动；
 - 与播放流共享带宽，读数是残值而非链路容量；
-- 只取最新一个样本，无平滑；一次抖动即可跨越档位边界；
-- 失败（读不到 1 KB）时完全保持当前档，不降档。
+- 只取最新一个样本，无平滑；一次抖动仍可能跨越档位边界，由 §6.3 的瞬态过滤和
+  §7.2 的退避兜底；
+- 失败（读不到 1 KB）时完全保持当前档，不降档；
+- 读数整体比旧版偏高，阈值表暂未重新标定，需要按新日志复核。
 
 ### 12.3 起播 50 s 锁定
 
@@ -687,7 +710,7 @@ v1.0.22 起由 §8.5 的 15 s 看门狗兜底：视频档再降一档，audio �
 
 | 文档 | 状态 |
 | --- | --- |
-| 本文 | 当前实现（v1.0.23：降档跳一档、audio-only 起播门槛 700 kbps、升档失败退避、切流看门狗） |
+| 本文 | 当前实现（v1.0.24：探针按后半段测速、切网瞬态样本不降档、audio-only 门槛 1000 kbps、升档失败退避、切流看门狗） |
 | `abrplayer/abrplayer-readme.md`「ABR 阈值」 | 阈值摘要，与本文一致；细节以本文为准 |
 | `doc/abrplayer-test-submission.md` §4/§6.3 | **已过时**：缺 `high`/`original` 阈值、缺严重降级 1 样本、缺 audio 跳过冷却 |
 | `abrplayer/README.md` | **已作废**：描述 EWMA/滑动窗口/被动码率/30 s 冷却/五档含 HEVC，与当前代码不符 |
@@ -698,7 +721,8 @@ v1.0.22 起由 §8.5 的 15 s 看门狗兜底：视频档再降一档，audio �
 
 | 提交 | 变更 |
 | --- | --- |
-| `v1.0.23` | 修复 Slow 4G 无法升档：audio→360p 门槛 1000→700 kbps；audio-only 稳定 60 s 后清零升档失败退避（`maybeResetUpgradeFailure`） |
+| `v1.0.24` | 按根因修复 Slow 4G 不升档：探针改为只计后半段吞吐（去掉建连/RTT 与慢启动）、单个塌陷样本不计入降档确认（`PROBE_SUDDEN_DROP_RATIO`）；audio→360p 门槛恢复 1000 kbps |
+| `v1.0.23` | 修复 Slow 4G 无法升档：audio→360p 门槛 1000→700 kbps；audio-only 稳定 60 s 后清零升档失败退避（`maybeResetUpgradeFailure`）。门槛改动已被 v1.0.24 撤回，退避清零保留 |
 | `v1.0.22` | 修复 Fast 4G→Slow 4G 抖动：audio 升档门槛 300→1000、dwell 15 s + 双样本；升档失败递增退避（90/180/600 s）；致命错误优先回滚；ABR 切流 15 s 未起播自动再降一档 |
 | `v1.0.21` | audio-only 致命错误后安排重连（2 次）；播放器事件校验实例，丢弃切换瞬间的旧播放器事件 |
 | `v1.0.20` | 降档改为固定落点（1440p→720p、1080p→360p、720p→360p、360p→audio），探针只决定是否降档 |
@@ -712,24 +736,24 @@ v1.0.22 起由 §8.5 的 15 s 看门狗兜底：视频档再降一档，audio �
 
 | 函数 | 行 | 作用 |
 | --- | --- | --- |
-| `selectBestStreamByBitrate` | 365 | 带宽 → 档位（降档已不再使用） |
-| `selectDowngradeStreamForCurrent` | 381 | 判断是否降档并取落点 |
-| `getDowngradeTargetStreamName` | 248 | 降档固定落点（720p 只降一档） |
-| `markUpgradeFailure` | 407 | 升档失败退避（90/180/600 s） |
-| `maybeResetUpgradeFailure` | 425 | 视频/音频档稳定 60 s 后清零失败退避 |
-| `audioOnlyUpgradeAllowed` | 438 | audio-only 升档 dwell |
-| `armSwitchWatchdog` | 642 | 切流 15 s 未起播兜底 |
-| `scheduleAudioOnlyReconnect` | 670 | audio-only 失败后的 8 s 重连 |
-| `maybeDowngradeByBandwidth` | 692 | 低带宽确认计数与触发 |
-| `probeAvailableBandwidth` | 731 | 执行探针并记录结果 |
-| `playbackHealthyForUpgrade` | 885 | 探针/升档健康门 |
-| `maybeProbeAndUpgrade` | 893 | 每个 tick 的完整决策 |
-| `performDowngrade` | 980 | 降档执行（卡顿/探针/强制） |
-| `performUpgrade` | 1034 | 升档执行 |
-| `attachPlayer` | 1117 | 建播放器、注册事件、重启监控 |
-| `startMonitorLoop` | 1355 | 2 s 监控循环 |
-| `safeSwitchToStream` | 1378 | 取地址并真正切流 |
-| `rememberAbrPlaybackQuality` / `savedAbrStartQuality` | 220 / 228 | 起播档位记忆 |
+| `selectBestStreamByBitrate` | 366 | 带宽 → 档位（降档已不再使用） |
+| `selectDowngradeStreamForCurrent` | 382 | 判断是否降档并取落点 |
+| `getDowngradeTargetStreamName` | 249 | 降档固定落点（720p 只降一档） |
+| `markUpgradeFailure` | 408 | 升档失败退避（90/180/600 s） |
+| `maybeResetUpgradeFailure` | 426 | 视频/音频档稳定 60 s 后清零失败退避 |
+| `audioOnlyUpgradeAllowed` | 439 | audio-only 升档 dwell |
+| `armSwitchWatchdog` | 643 | 切流 15 s 未起播兜底 |
+| `scheduleAudioOnlyReconnect` | 671 | audio-only 失败后的 8 s 重连 |
+| `maybeDowngradeByBandwidth` | 693 | 低带宽确认计数、瞬态过滤与触发 |
+| `probeAvailableBandwidth` | 742 | 执行探针并记录结果 |
+| `playbackHealthyForUpgrade` | 896 | 探针/升档健康门 |
+| `maybeProbeAndUpgrade` | 904 | 每个 tick 的完整决策 |
+| `performDowngrade` | 992 | 降档执行（卡顿/探针/强制） |
+| `performUpgrade` | 1046 | 升档执行 |
+| `attachPlayer` | 1129 | 建播放器、注册事件、重启监控 |
+| `startMonitorLoop` | 1367 | 2 s 监控循环 |
+| `safeSwitchToStream` | 1390 | 取地址并真正切流 |
+| `rememberAbrPlaybackQuality` / `savedAbrStartQuality` | 221 / 229 | 起播档位记忆 |
 | `probeBandwidth`（`utils.js`） | 373 | HTTP 测速实现 |
 | `startSiteAbr`（`main.js`） | 1095 | 起播入口 |
 | `pickInitialAutoStream`（`main.js`） | 908 | 起播档位选择 |
