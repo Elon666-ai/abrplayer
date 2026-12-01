@@ -258,7 +258,7 @@ GET /api/play/txUrl?stream=demo1-fwh_standard_hevc
 
 ```javascript
 const CONFIG = {
-  SCRIPT_VERSION: 'v1.0.18',
+  SCRIPT_VERSION: 'v1.0.19',
   ABR_SWITCH_COOLDOWN_MS: 50000,
   MONITOR_INTERVAL_MS: 2000,
   UPGRADE_PROBE_INTERVAL_MS: 12000,
@@ -293,7 +293,10 @@ const DOWNGRADE_THRESHOLDS_KBPS = {
 };
 ```
 
-升级确认次数为 1，降级确认次数为 3。严重降级（一次跨两档及以上）使用 `SEVERE_DOWNGRADE_CONFIRM_COUNT = 1`。
+升级确认次数为 1。降级固定**连降两档**：1440p → 720p、1080p → 360p、720p → audio，
+探针只决定“要不要降”，不再决定降到哪一档。360p 往下的两档降级会落到 audio，
+跨度算 1 档，需要 `DOWNGRADE_CONFIRM_COUNT = 3` 个连续样本；其余降级跨 2 档，
+按 `SEVERE_DOWNGRADE_CONFIRM_COUNT = 1` 立即执行。卡顿触发的降级同样连降两档。
 
 起播档位：auto 模式优先按上次 ABR 实际播放的档位起播（保存在 30 天有效的
 `phil_abr_restart_quality` cookie，只记录 `economic` / `standard` / `high`）。
@@ -310,8 +313,8 @@ const DOWNGRADE_THRESHOLDS_KBPS = {
   探针 > 600 kbps、720→360 低于 500 kbps；720p/1080p/1440p 的升/降阈值分别是
   1600/1200、3200/2400。阈值之间保持当前档（滞回）；
 - 升档一次只上一档，且要探针越过阈值；
-- 降档按 tencent-abrplayer 的方式选目标：当前档阈值被击穿后，直接选测速能支撑
-  的最高档，所以严重掉速会跨档（例如 1440p → 720p），轻微掉速才逐档下降。
+- 降档直接选测速能支撑的最高档，所以严重掉速会跨档（例如 1440p → 720p），
+  轻微掉速才逐档下降。
   普通降档要 2 个连续样本确认；严重降档（跨两档及以上，或探针低于阈值的
   0.6 倍）只等 1 个样本，避免用户多冻结 12 秒；
 - 视频丢包、RTT、解码 FPS 目前只用于统计/上报，不参与客户端升降档判定；
