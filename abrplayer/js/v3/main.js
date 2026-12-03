@@ -443,7 +443,12 @@ function playResultPayload(extra) {
 }
 
 function notifyPlaySuccess(info) {
-  if (playResultSettled) return;
+  // A start that already timed out can still paint later (weak link, slow
+  // handshake, ABR retry). The parent has seen onError and is showing its
+  // failure state, so the late success must still be delivered: without it the
+  // embed stays broken while the player is actually running underneath.
+  const recovered = playResultSettled && lastPlayStatus === 'failed';
+  if (playResultSettled && !recovered) return;
   playResultSettled = true;
   clearPlayResultTimer();
   clearPpcdnStartPoll();
@@ -451,7 +456,8 @@ function notifyPlaySuccess(info) {
   // A successful start means the new player is painting: reveal it.
   if (typeof unfreezeLastFrame === 'function') unfreezeLastFrame();
   const payload = playResultPayload(Object.assign({ phase: 'playback' }, info || {}));
-  console.log(`[Embed] onSuccess request=${payload.requestId} trigger=${payload.trigger}`);
+  if (recovered) payload.recovered = true;
+  console.log(`[Embed] onSuccess request=${payload.requestId} trigger=${payload.trigger}${recovered ? ' (recovered after a reported failure)' : ''}`);
   emitEmbedEvent('onSuccess', payload);
 }
 
@@ -906,6 +912,12 @@ function previewGridStreamForQuality(quality) {
 // one (never 1440p or audio-only, see savedAbrStartQuality). Without a saved
 // value it keeps the historical 720p fast start.
 function pickInitialAutoStream(preferredQuality) {
+  // Saving power: a remembered 1080p start is not worth the decode cost on a
+  // low battery, and the ABR would stop climbing there anyway.
+  if (preferredQuality && ABRState.lowPowerMode
+      && getQualityRank(preferredQuality) > getQualityRank(CONFIG.LOW_POWER_MAX_QUALITY)) {
+    preferredQuality = CONFIG.LOW_POWER_MAX_QUALITY;
+  }
   if (preferredQuality) {
     const preferred = getPreferredStreamForQuality(preferredQuality);
     if (preferred) return preferred;
@@ -1125,6 +1137,16 @@ async function startSiteAbr(siteName) {
   if (level === 'bottom' || level === 'auto') level = 'standard';
   let url = await getWebrtcUrlForLevel(level);
   if (!url) url = await getWebrtcUrl(playbackStream);
+  // A cold start on a weak link can lose the URL request at the exact moment
+  // the embed opens. Without a retry that ends in onError with no player at
+  // all, so there is nothing for the start watchdog to supervise yet.
+  if (!url) {
+      console.warn(`[Init] no URL for ${pick} on the first try; retrying in 1200 ms.`);
+      await new Promise(resolve => setTimeout(resolve, 1200));
+      if (requestSeq !== playRequestSeq) return;
+      url = await getWebrtcUrlForLevel(level);
+      if (!url) url = await getWebrtcUrl(playbackStream);
+  }
   if (requestSeq !== playRequestSeq) return;
 
   if (url) {
@@ -1133,7 +1155,8 @@ async function startSiteAbr(siteName) {
       attachPlayer({
         source: url,
         audioOnly: isAudioOnlyStream(pick, ''),
-        audioOnlySourceStream: playbackStream
+        audioOnlySourceStream: playbackStream,
+        initialStart: true
       });
   } else {
       console.error('Auto start failed: No URL');
@@ -1960,10 +1983,11 @@ $('#stopPlay').on('click', function() {
   $('ul.stat').empty();
 });
 
-$('#navAutoPlay').on('click', function(event) {
+$('#navAutoPlay').on('click', async function(event) {
   event.preventDefault();
   if (pageMode === 'auto') return;
   setPageMode('auto');
+  await startSelectedQuality();
 });
 
 $('#navManualPlay').on('click', function(event) {
@@ -2222,6 +2246,9 @@ $('#enterFullScreen').on('click', function() {
 
 document.addEventListener('DOMContentLoaded', async function() {
     await initStatApiConfig();
+    // Battery / page-suspension handling (low power mode, screen lock, tab
+    // freeze). Idempotent, and deliberately before playback starts.
+    if (typeof initPowerMonitor === 'function') initPowerMonitor();
     // Not on the playback-critical path - fetch in parallel, don't block startup.
     if (typeof initRecordDurationConfig === 'function') initRecordDurationConfig();
     const params = new URLSearchParams(window.location.search);
@@ -2253,8 +2280,14 @@ document.addEventListener('DOMContentLoaded', async function() {
       return;
     }
     updateAutoWebrtcUrlPreview();
-    // Auto-play on load (embedded with autoplay param, or standalone player)
+    // A page load has no user gesture. Browsers may reject an audible play()
+    // even after the WebRTC connection is receiving media. Start muted; the
+    // viewer can unmute explicitly.
     if ((pageEmbeddedMode && isTruthyParam(params.get('autoplay'))) || !pageEmbeddedMode) {
+      if (!playerMuted && typeof setPlayerMuted === 'function') {
+        console.log('[PlayerAudio] starting autoplay muted; use the volume button to enable sound.');
+        setPlayerMuted(true);
+      }
       await startSelectedQuality();
     }
     markEmbedControlReady();

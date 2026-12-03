@@ -255,8 +255,8 @@
                   streams configured in the backend; <code>audio-only</code> plays the 720P audio track with a snapshot.</td></tr>
               <tr><td><code>embedded</code></td><td><code>1</code>, <code>true</code></td><td>Hide the player chrome and fill the frame (for iframes). The video is
                 scaled to cover the container, so there are no side bars and the overflowing edges are cropped.</td></tr>
-              <tr><td><code>autoplay</code></td><td><code>1</code>, <code>true</code></td><td>Start playback automatically; only applies in embedded mode.</td></tr>
-              <tr><td><code>muted</code></td><td><code>1</code>, <code>true</code></td><td>Start muted (required by most browsers for autoplay).</td></tr>
+              <tr><td><code>autoplay</code></td><td><code>1</code>, <code>true</code></td><td>Start muted playback automatically in embedded mode. Standalone pages start automatically.</td></tr>
+              <tr><td><code>muted</code></td><td><code>1</code>, <code>true</code></td><td>Start muted. Automatic playback also starts muted; use the volume button to enable sound.</td></tr>
               <tr><td><code>preview</code></td><td><code>grid</code></td><td>Show the multi-stream preview grid; requires embedded mode.</td></tr>
               <tr><td><code>controls</code></td><td><code>all</code>, <code>none</code>, or a list</td><td>Iframe only. Comma list of control buttons to
                 <strong>keep</strong> (for example <code>play,time</code>); <code>none</code> hides the whole control bar. Default <code>all</code>.</td></tr>
@@ -362,9 +362,9 @@ frame.contentWindow.postMessage({
     <script src="./js/view.js"></script>
     
     <script src="./js/v3/utils.js?v=1.0.16"></script>
-    <script src="./js/v3/abrplayer.js?v=1.5.2"></script>
-    <script src="./js/ppcdn/ppcdn.js?v=1.0.35"></script>
-    <script src="./js/v3/main.js?v=1.0.32"></script>
+    <script src="./js/v3/abrplayer.js?v=1.5.12"></script>
+    <script src="./js/ppcdn/ppcdn.js?v=1.0.44"></script>
+    <script src="./js/v3/main.js?v=1.0.36"></script>
 
     <!-- <script src="./js/main-v1.0.3.js"></script> -->
   </body>

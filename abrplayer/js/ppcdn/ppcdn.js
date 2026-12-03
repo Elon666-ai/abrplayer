@@ -48,7 +48,7 @@ window.PpcdnPlayer = (function () {
         // (RTT, loss, decoded FPS, availableIncomingBitrate) - it no longer
         // downloads a probe asset, so the old __pplayerBwProbeUrls hook is gone.
         // Layer decisions stay entirely inside the SDK.
-        const mod = await import(scriptBase + 'pplayer-sdk.js?v=1.0.35');
+        const mod = await import(scriptBase + 'pplayer-sdk.js?v=1.0.44');
         state.PPPlayer = (mod && (mod.default || mod.PPPlayer)) || window.PPPlayer;
         state.ready = true;
     }

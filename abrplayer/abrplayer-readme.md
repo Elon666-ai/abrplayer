@@ -24,7 +24,8 @@ http://127.0.0.1:8080/
 /?site=studio_demo1&view=fwh&quality=audio
 ```
 
-页面默认不自动播放，用户需要点击播放按钮。`embedded=1&autoplay=1&preview=grid&muted=1` 用于 multipusher 的内嵌预览场景。
+普通播放页进入后自动静音播放，点击音量按钮可开启声音；从 Manual Play 或 API Document 切回 Auto Play 也会立即播放当前选择。
+内嵌单路播放器需带 `autoplay=1` 才会进入后自动静音播放，`embedded=1&autoplay=1&preview=grid&muted=1` 用于 multipusher 的内嵌预览场景。
 
 ## URL 参数
 
@@ -35,9 +36,9 @@ http://127.0.0.1:8080/
 | `quality` | 支持 `auto`、`1080P`、`720P`、`360P`、`audio`，内部归一化为 `auto`、`high`、`standard`、`economic`、`bottom`。 |
 | `bottom` / `economic` / `standard` / `standardHevc` / `high` | 可覆盖对应档位的精确流名，multipusher 预览链接会使用这些参数。 |
 | `embedded` | `1` 时进入内嵌模式：隐藏播放器边框/控制栏，画面按 cover 铺满 iframe（保持比例、不留左右黑边，超出部分裁切）；`preview=grid` 的宫格也按 cover 铺满。 |
-| `autoplay` | 配合内嵌预览使用。 |
+| `autoplay` | 内嵌单路播放器设为 `1` 时进入后自动静音播放；普通页面进入后默认自动静音播放。 |
 | `preview` | `grid` 时显示预览网格。 |
-| `muted` | `1` 时静音播放。 |
+| `muted` | `1` 时静音播放；页面自动播放时也会静音起播。 |
 | `controls` | 仅 `embedded=1` 生效。播放控制按钮白名单：默认 `all`；`none` 隐藏整条控制栏；也可用逗号列出要保留的按钮，如 `play,time`。 |
 | `hideControls` | 仅 `embedded=1` 生效。播放控制按钮黑名单，逗号分隔，如 `fullscreen,mute`。 |
 
@@ -96,7 +97,7 @@ frame.contentWindow.postMessage({ action: 'setQuality', quality: 'economic' }, '
 | --- | --- |
 | `abrplayer:ready` | 播放器初始化完成，父页面可以开始发送控制消息。 |
 | `abrplayer:state` | 每次应用 site/view/quality/cdn 变化后回传当前状态（`site`、`view`、`quality`、`cdn`、`muted`、`mode`），并带本次命令的 `requestId`。 |
-| `onSuccess` | 播放成功（真正开始播放）时回传一次，带 `requestId`、`trigger`、`stream`、`streamSource`、`quality`、`resolution`、`codec`、`loadTimeMs`。`source` 始终是 `abrplayer`，实际起播的源流名在 `streamSource`。 |
+| `onSuccess` | 播放成功（真正开始播放）时回传一次，带 `requestId`、`trigger`、`stream`、`streamSource`、`quality`、`resolution`、`codec`、`loadTimeMs`。`source` 始终是 `abrplayer`，实际起播的源流名在 `streamSource`。弱网下首次起播可能先超时（父页面已收到 `onError`），随后播放器重连成功；这种“迟到”的 `onSuccess` 仍会回传，并带 `recovered: true`，父页面应据此撤掉错误态。 |
 | `onError` | 播放失败时回传一次，带 `requestId`、`trigger`、`phase`、`reason`、`message`；控制消息本身执行失败时为 `phase: 'command'`。 |
 | `onMute` | 静音状态变化时回传，带 `muted`；以 `muted=1` 起播时，控制通道就绪后会补发一次初始静音状态。 |
 
@@ -238,7 +239,7 @@ GET /api/play/txUrl?stream=demo1-fwh_standard_hevc
 | standard | `{siteName}_standard` | `{siteName}_standard` | 1000k | H.264 |
 | high | `{siteName}` | `{siteName}` | 2000k | H.264 |
 
-`bottom` 是播放器内部逻辑档位。当前实现通过 `getPlaybackStreamForRequest()` 将 `_audio` 逻辑流转换为 `_standard`（720p）播放请求，并设置 `receiveVideo=false`、`receiveAudio=true`；720p 不可用时依次回退到 `original`/`high`/`economic`。
+`bottom` 是播放器内部逻辑档位。播放纯音频时默认取 `_standard`（720p）音轨。
 
 ## HEVC 策略
 
@@ -258,7 +259,7 @@ GET /api/play/txUrl?stream=demo1-fwh_standard_hevc
 
 ```javascript
 const CONFIG = {
-  SCRIPT_VERSION: 'v1.5.2',
+  SCRIPT_VERSION: 'v1.5.12',
   ABR_SWITCH_COOLDOWN_MS: 50000,
   MONITOR_INTERVAL_MS: 2000,
   UPGRADE_PROBE_INTERVAL_MS: 12000,
@@ -281,6 +282,15 @@ const CONFIG = {
   BITRATE_DOWN_FACTOR: 0.6,
   STALL_THRESHOLD_MS: 5000,
   MEDIA_STALL_STATS_FRESH_MS: 10000,
+  BATTERY_LOW_LEVEL: 0.2,
+  LOW_POWER_MAX_QUALITY: 'standard',
+  PAGE_SUSPEND_GAP_MS: 6000,
+  RESUME_MIN_HIDDEN_MS: 3000,
+  RESUME_CHECK_DELAY_MS: 1500,
+  RESUME_MEDIA_GRACE_MS: 4000,
+  RESUME_STALL_GRACE_MS: 8000,
+  RESUME_REBUILD_COOLDOWN_MS: 15000,
+  USER_PAUSE_INPUT_WINDOW_MS: 5000,
   LOG_WEBRTC_EVENTS: false
 };
 ```
@@ -307,7 +317,7 @@ const DOWNGRADE_THRESHOLDS_KBPS = {
 升档 90 s / 180 s / 600 s（按连续失败次数递增）；视频档或 audio-only 稳定播放
 60 s 后清零，避免 3G 阶段的失败在切到 4G 后继续禁升。
 
-audio → 360p 的门槛仍是 1000 kbps。之前 Slow 4G（真实约 1.2 Mbps）读出来只有
+普通 audio → 360p 的门槛是 1000 kbps。之前 Slow 4G（真实约 1.2 Mbps）读出来只有
 785 kbps，是**探针测量偏低**：`utils.js` 的 `probeBandwidth()` 从 `fetch` 发起前
 开始计时，把 DNS/TCP/TLS/TTFB 都算进了分母。v1.0.24 改为只统计后半段传输
 （120 KB 中的后 60 KB），不再计入建连/RTT 和慢启动，读数更接近真实吞吐；
@@ -321,8 +331,7 @@ audio → 360p 的门槛仍是 1000 kbps。之前 Slow 4G（真实约 1.2 Mbps�
 （视频档不直接跳 audio）；360p → audio 再降一档。探针只决定“要不要降”，不决定
 降到哪一档。1440p/1080p → 360p 跨 2–3 档，按 `SEVERE_DOWNGRADE_CONFIRM_COUNT = 1`
 执行；720p → 360p、360p → audio 跨 1 档，需要 `DOWNGRADE_CONFIRM_COUNT = 3`
-个连续样本。卡顿触发的降级落点相同（360p）：auto 模式下 Heavy lag 直接落到 360p
-（v1.0.31，v1.0.32 起还包括 SDK 没报卡顿事件、只是视频帧不再增长的情况）。
+个连续样本。auto 模式下，超过 5 秒的重度卡顿也按同样的档位顺序降级。
 
 致命播放错误也复用同一套固定落点（v1.0.25）：15 s 观察期内回到升级前的档位，
 否则按 1440p/1080p/720p→360p 下降，只有 360p 才会落到 audio-only，
@@ -378,28 +387,11 @@ SDK 重连预算与 `-2004`（v1.0.30）：`-2004` 是 TXLivePlayer 的 `PLAY_ER
 `__abrLastConnectCode`），看门狗继续把它们算作进展，只在延长观察窗的 `[ABR]` 行里带上
 最后一次事件码（`(last WebRTC event 1005)`）。排查连接问题时把开关改为 `true` 即可恢复。
 
-卡顿直落 360p（v1.0.31）：auto 模式下缓冲卡顿超过 `STALL_THRESHOLD_MS`（5 s）时，
-降档目标由 `getStallDowngradeTarget()` 直接指定为 360p（`economic`）：1440p / 1080p / 720p
-卡顿都是同一落点（与带宽降级一致）；只有 360p 自身卡顿时才按固定落点落到
-audio-only，视频档不会直接跳 audio。卡顿降档仍受 50 s 冷却与
-`isSwitching` 限制；升级观察期内发生卡顿仍记一次升档失败并进入退避。手动档不受影响。
+重度卡顿（v1.5.11）：腾讯线路 auto 模式起播后，缓冲或视频接收停滞超过 5 秒时，
+跳过 50 秒切档冷却，直接降到 `economic`（360p）并继续视频播放。已在 360p 时再次发生重度卡顿，进入纯音频。
+视频计数判断要求页面可见、播放器未暂停，且近期仍收到统计。升级观察期内出现卡顿仍计入升档退避。
 
-上游没有数据时的卡顿（v1.0.32）：SDK 只有在能算出帧率时才发 `1009`/`1010`。上游
-`stream-empty` 时画面停在最后一帧，`webrtcstats` 仍每秒上报、但 `video.bitrate` 为 0，
-SDK 要连续 10 个零码率样本才发 `1006` 并自行重连，于是既没有卡顿事件，也没有 `-2004`
-之前的降档，auto 模式会一直停在冻结的 1440p/720p 上（用户日志里是约 33 s 后开始每 10 s
-一次的 `1005`/`1006`，画面不动）。v1.0.32 用**累计帧计数**补上这条路径：
-`framesReceived`（缺失时退回 `framesDecoded`）连续 `STALL_THRESHOLD_MS` 不增长，且页面
-可见、播放器未暂停、stats 仍在 `MEDIA_STALL_STATS_FRESH_MS`（10 s）内上报、该实例已经
-出过画、当前不是 audio-only 时，由 `maybeDowngradeForMediaStall()` 按同一落点**直接降到
-360p**，日志为 `[Stall] Heavy lag detected: no video data for Nms (...)`。这条路径
-**不受 50 s 冷却限制**（`performDowngrade(..., { emergency: true })`）：画面已经停了，
-等冷却结束只会先等到 `-2004`。每个播放器实例只降一次，避免降档请求被忽略时每 2 s 重试。
-
-目标地址对比（v1.0.30）：`safeSwitchToStream()` 打印 `[Switch] target URL: ...`，手动
-`startLevelStream()` 打印 `[Init] target URL: ...`；`describePlaybackUrlForLog()` 只把
-`txSecret` 之类的签名参数换成 `***`，保留 host / path / `txTime`，可直接核对 ABR 与手动
-是否解析出同一个地址。
+手动起播时，`startLevelStream()` 输出经过脱敏的 `[Init] target URL: ...`，保留 host、path 和 `txTime`。
 
 起播档位：auto 模式优先按上次 ABR 实际播放的档位起播（保存在 30 天有效的
 `phil_abr_restart_quality` cookie，只记录 `economic` / `standard` / `high`）。
@@ -409,7 +401,7 @@ SDK 要连续 10 个零码率样本才发 `1006` 并自行重连，于是既没�
 ## ppcdn 线路 ABR
 
 `cdn=ppcdn` 时换层完全由 `abrplayer/js/ppcdn/pplayer-sdk.js` 内部的客户端 ABR
-完成（v1.0.35 同步自上游 pplayer `57431b7`，打包在 SDK 里的 `abr-engine.mjs`），页面不再
+完成（v1.0.44 同步自本地 pplayer 工作区，打包在 SDK 里的 `abr-engine.mjs`），页面不再
 叠加第二套 ABR 算法（原来的 `js/ppcdn/ppcdn-abr.js` 已删除）：
 
 - 判定信号全部来自 WebRTC 接收统计，不再下载测速资源：媒体 RTT（相对本会话基线
@@ -417,11 +409,22 @@ SDK 要连续 10 个零码率样本才发 `1006` 并自行重连，于是既没�
   严重、≤0.3% 才算健康）、解码 FPS（低于源 FPS 的 75%）、到达 FPS（TCP 排队时
   帧到达变慢）以及接收端容量估计 `availableIncomingBitrate`；
 - 坏样本连续 3 个才降档（`BAD_MEDIA_CONFIRMATIONS`），好样本连续 5 个才考虑升档；
+  升档用 Stat 面板显示的 `framesPerSecond` 作为解码帧率，与最近约 5 秒收到的视频帧数平均帧率比较；
+  解码帧率不低于源帧率减 2 FPS 即算足帧，不因单秒接收或解码计数波动清空连续好样本。
+  单次即时解码计数偏低不会清空升档健康样本；连续 3 次低帧仍可降档，停帧检测也继续使用即时计数；
+  单次轻微丢包或 RTT 波动则重置连续好样本计数，同时保留稳定观察窗口；
 - 降档一次跨两档（`stepDownTarget`）：1440p → 720p、1080p → 360p，更低的档位
-  夹到最低视频档；最低视频档仍然不健康才停到 audio-only（`audio_only`）。切换后
+  夹到最低视频档；按常规 ABR 降至最低档后仍不健康时进入 audio-only（`audio_only`）。切换后
   有 5 s settle 期，目标层还没渲染出来时按 `switch_rendering` 处理、不计坏样本；
 - 停在 audio-only 后，要 15 s 连续健康的音频、稳定 RTT 且容量够最低视频档才试着
   回视频；失败回滚到 audio 并进入升档退避（90 s 起，最长 8 min）；
+- 低电量（Battery Status API 可用时，电量 ≤20% 且未充电）把最高档限制在 720p：
+  `setMaxHeight(720)` 对自动升档、手动选档和起播同时生效；当前高于 720p 时立即
+  降到最高允许档（reason `battery_cap`），充电或电量恢复后解除上限。iOS Safari
+  没有该 API，这条策略在 iPhone 上不生效；
+- 已起播的视频缓冲或画面冻结超过 5 秒时，SDK 直接进入纯音频，优先保留当前 WebRTC
+  连接的音轨。原连接断开或发生切换时，从最低可用视频档取音轨；
+- 页面隐藏时保持媒体元素播放，音频可继续播放。ABR 暂停决策，隐藏时间不计入卡顿或升档观察窗口；
 - 媒体 RTT > 800 ms 时禁止升档，并把禁升状态锁 5 s；升档先做 10–15 s trial，
   不健康就回到原来的档位并退避；
 - 决策通过 `SELECT_LAYER`（reason 如 `congestion` / `fps_low` / `decode_stall` /
@@ -476,6 +479,26 @@ ppcdn 的控制通道（`/ws/control?session_id=...`）和 WHEP 会话绑定在�
 
 注意：一直停留在前台时，如果控制通道单独断掉（网络抖动、边缘/LB 掉会话），本机制不会触发——那种情况仍然是 SDK 等到 PeerConnection 失败后重建。
 
+## 低电量与页面挂起（tencent）
+
+`abrplayer.js` 里的 `initPowerMonitor()` 在 `DOMContentLoaded` 和每次
+`attachPlayer()` 时调用（幂等），处理两类低功耗信号：
+
+- **能读到电量时**（Chrome / Edge / Android）：电量 ≤20% 且未充电进入低电量模式。
+  该上限**只对 ABR（auto）模式生效**：不主动测速、自动升档与按上次档位起播都
+  封顶 720p；如果当前 ABR 档位高于 720p，会以 `[ABR] LOW POWER CAP` 立即切到
+  720p，避免继续耗电。手动选档是观众选择，不受电量影响（手动选 1080p/1440p
+  不会被降档），也不会被封顶。
+- **所有浏览器**：`visibilitychange` / `pagehide` / `pageshow` 以及监控循环间隔
+  （>6 s）识别页面挂起。隐藏不足 3 s 不处理；回到前台后若元素仍暂停且不是观众
+  主动暂停，先补 `play()`；再等 4 s 视频计数仍不前进，就在**同一档位**重建
+  （`resume`，交给切流看门狗），并在 8 s 内暂停冻结检测，避免刚恢复就被判卡顿
+  降到 360p。手动选档只补 `play()`，不会自动重建。
+
+iOS Safari 没有 Battery Status API，读不到系统「低电量模式」；iPhone 上低电量
+模式主要通过更快锁屏导致页面挂起，因此由上面的挂起恢复路径兜底。日志以
+`[Power]` 开头，详见 [`doc/tencent-abr-algorithm.md`](../doc/tencent-abr-algorithm.md) §8.6。
+
 ## 带宽探测
 
 主动测速只下载同源静态资源，不依赖视频编码能力：
@@ -498,11 +521,20 @@ NIOES8001.jpeg
 4. 创建新的 `TCPlayer` 实例。
 5. 新流进入 `playing` 后移除 canvas。
 
-auto 模式降到 bottom 或手动选择 audio 时：
+auto 模式的**第一次起播也按一次切流处理**：`startSiteAbr()` 以 `initialStart: true`
+建播放器，`attachPlayer()` 置 `isSwitching = true` 并以 `initial_start` 武装同一个
+切流看门狗。弱网下首次 720p 建连如果既不出画、也不报 fatal error，看门狗会先同档
+重连一次，第二个空窗再落到 360p（360p 才继续到 audio-only），不再干等 TCPlayer
+报 `-2004`。手动选档/切台仍然不设看门狗。取地址失败也会等 1.2 s 重试一次后再报
+`onError`。
+
+embed 的播放结果在超时（20 s）后不会永久锁死：如果播放器随后重连成功，
+`onSuccess` 仍会补发并带 `recovered: true`，父页面据此撤掉错误遮罩。
+
+播放器进入 audio-only 时：
 
 - 逻辑质量标记为 `bottom`。
-- 播放请求切到 `{siteName}_economic`。
-- TCPlayer 配置 `receiveVideo=false`、`receiveAudio=true`。
+- 默认取 `standard` 音轨。TCPlayer 配置 `receiveVideo=false`、`receiveAudio=true`。
 - 页面隐藏 video，显示本地 fallback snapshot。
 - 兜底 audio 流上的 fatal player error 会被抑制，避免反复降级。
 
@@ -530,11 +562,12 @@ localStorage key: abrplayer:fallbackSnapshot
 
 处理顺序：
 
-1. audio-only 兜底流错误：清理错误状态，8 s 后重连（最多 2 次）；若音频仍在出流则自动取消重连。
-2. `-2004` 且流名包含下划线：尝试 legacy 流名回退。
-3. HEVC 网络异常：按网络问题降级，不进入 HEVC backoff。
-4. HEVC 非网络错误：回退到 H.264 standard 并进入 HEVC backoff。
-5. 其他 fatal error：15 s 观察期内回到升级前的档位，否则按固定落点下降（1440p/1080p/720p→360p，只有 360p 落到 audio-only）；并暂停自动升档 90 s / 180 s / 600 s（按连续失败次数递增）。
+1. audio-only 兜底流错误：清理错误状态，8 秒后重连，最多两次。音频恢复后取消重连。
+2. 自动播放重度卡顿后收到 `-2004`：按固定落点降档。
+3. 其他 `-2004` 且流名包含下划线：尝试 legacy 流名回退。
+4. HEVC 网络异常：按网络问题降级，不进入 HEVC backoff。
+5. HEVC 非网络错误：回退到 H.264 standard 并进入 HEVC backoff。
+6. 其他 fatal error：15 s 观察期内回到升级前的档位，否则按固定落点下降（1440p/1080p/720p→360p，只有 360p 落到 audio-only）；并暂停自动升档 90 s / 180 s / 600 s（按连续失败次数递增）。
 
 ## StatAPI 上报
 
@@ -554,7 +587,7 @@ localStorage key: abrplayer:fallbackSnapshot
 
 ## 控制台日志
 
-播放成功时会输出：
+播放成功时会输出以下日志，控制台会放大并加粗 `resolution` 字段。
 
 ```text
 [Player] playing stream=..., quality=..., level=..., codec=..., resolution=..., loadTime=... ms
@@ -571,4 +604,5 @@ audio 统计会输出：
 - 切流仍是断开旧 WebRTC、重新连接新 WebRTC 的 hard switch。
 - ABR 决策完全在浏览器侧完成，服务端不做播放端 ABR。
 - 同源静态资源测速不能完整代表真实 WebRTC 链路。
-- `bottom` 仍是播放器逻辑档位，不是当前 Tencent SRT 的独立播放流；实际 audio-only 使用 `_standard`（720p）流的音轨并关闭视频。
+- `bottom` 是播放器逻辑档位。纯音频复用视频档提供的音轨。
+- iOS Safari 没有 Battery Status API，读不到系统低电量模式；只能通过页面挂起/恢复间接处理。

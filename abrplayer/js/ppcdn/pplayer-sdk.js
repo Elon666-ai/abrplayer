@@ -730,6 +730,12 @@ const stallWatchdog = new StallWatchdog({
 // threshold counts as one lag event; the totals ride along on the viewer
 // session (start/heartbeat/stop) so ppcenter can derive a rebuffering rate.
 const lagTracker = new LagTracker();
+const HEAVY_LAG_MS = 5000;
+let heavyLagTimer = null;
+let videoFreezeSince = null;
+let lastVideoPlaybackPeer = null;
+let heavyLagAudio = null;
+let fallbackHeavyLagP2P = null;
 
 // Playout buffer length: how much media the jitter buffer holds before
 // rendering, trading latency against resilience to jitter. Purely local -
@@ -1243,6 +1249,7 @@ function armFirstVideoFrameCallback(generation) {
     firstFrameCallbackArmed = true;
     video.requestVideoFrameCallback(() => {
         if (generation !== readerGeneration) return;
+        lastVideoPlaybackPeer = playbackPeer();
         if (firstFrameAt === null) {
             firstFrameAt = Date.now();
             startupMark('first-frame');
@@ -1255,8 +1262,108 @@ function armFirstVideoFrameCallback(generation) {
 function attachEdgeMedia(stream, generation) {
     if (generation !== readerGeneration || !stream) return;
     pendingEdgeMediaStream = null;
-    if (video.srcObject !== stream) video.srcObject = stream;
+    attachPlaybackMedia(stream);
     armFirstVideoFrameCallback(generation);
+}
+
+function attachPlaybackMedia(stream) {
+    currentMediaStream = stream;
+    if (heavyLagAudio) {
+        const audio = stream.getAudioTracks();
+        const attached = video.srcObject?.getAudioTracks() || [];
+        if (video.srcObject && video.srcObject.getVideoTracks().length === 0 &&
+            audio.length === attached.length && audio.every(track => attached.includes(track))) return;
+        video.srcObject = new MediaStream(audio);
+        video.play().catch(() => {});
+    } else if (video.srcObject !== stream) {
+        video.srcObject = stream;
+    }
+}
+
+function playbackPeer() {
+    return activePlaybackPath?.pc || reader?.pc;
+}
+
+function clearHeavyLagTimer() {
+    clearTimeout(heavyLagTimer);
+    heavyLagTimer = null;
+}
+
+function syncHeavyLagAudio() {
+    const state = heavyLagAudio;
+    const pc = playbackPeer();
+    if (!state || pc?.connectionState !== 'connected' ||
+        controlClient?.ws?.readyState !== WebSocket.OPEN) return;
+    if (reader && activePlaybackPath === reader && reader.sessionId !== controlClient.sessionId) return;
+
+    const useLowest = state.useLowest || pc !== state.pc;
+    const lowest = useLowest ? abrEngine.videoTrackIds[0] : undefined;
+    if (useLowest && lowest === undefined && abrEngine.audioTrackId === null) return;
+    if (state.socket !== controlClient.ws) {
+        state.socket = controlClient.ws;
+        state.lowest = undefined;
+        state.pauseSent = false;
+    }
+    if (lowest !== undefined && state.lowest !== lowest) {
+        if ((videoPaused ? lastVideoTrackId : abrEngine.currentTrackId) !== lowest) {
+            controlClient.selectLayer(lowest, ABR_REASON_AUTO_BANDWIDTH);
+        }
+        state.lowest = lowest;
+    }
+    if (!state.pauseSent) {
+        state.pauseSent = controlClient.setMediaState({ video: 'paused', audio: audioPaused ? 'paused' : 'resumed' });
+    }
+    if (abrEngine.audioTrackId !== null) {
+        abrEngine.audioOnlyAuto = abrEngine.isAutoMode;
+        abrEngine.notifyLayerSwitched(abrEngine.audioTrackId);
+        previousTrackType = 'audio';
+    }
+}
+
+function enterHeavyLagAudio() {
+    if (heavyLagAudio || videoPaused || document.hidden || streamParked ||
+        !video.srcObject || (!firstFrameDecoded && firstFrameAt === null)) return;
+    const pc = playbackPeer();
+    const sourcePeer = lastVideoPlaybackPeer || pc;
+    heavyLagAudio = { pc: sourcePeer, useLowest: pc?.connectionState !== 'connected' || pc !== sourcePeer };
+    clearHeavyLagTimer();
+    captureAudioOnlyCover();
+    videoPaused = true;
+    audioPaused = false;
+    if (abrEngine.videoTrackIds.includes(abrEngine.currentTrackId)) lastVideoTrackId = abrEngine.currentTrackId;
+    pendingLayerRender = null;
+    restoreLayerRenderBuffer();
+    catchUpController.reset();
+    stallWatchdog.reset();
+    attachPlaybackMedia(video.srcObject);
+    syncHeavyLagAudio();
+    if (heavyLagAudio.useLowest && activePlaybackPathName === 'p2p') fallbackHeavyLagP2P?.();
+    showToast('Weak network, switching to audio...');
+}
+
+function checkVideoFreeze(stalled) {
+    if (!stalled || videoPaused || document.hidden || streamParked ||
+        (!firstFrameDecoded && firstFrameAt === null) || !video.srcObject) {
+        videoFreezeSince = null;
+        return;
+    }
+    const now = performance.now();
+    videoFreezeSince ??= now;
+    if (now - videoFreezeSince > HEAVY_LAG_MS) {
+        lagTracker.endStall();
+        enterHeavyLagAudio();
+    }
+}
+
+function leaveHeavyLagAudio() {
+    if (!heavyLagAudio) return;
+    heavyLagAudio = null;
+    videoFreezeSince = null;
+    if (currentMediaStream) {
+        attachPlaybackMedia(currentMediaStream);
+        video.play().catch(() => {});
+    }
+    hideAudioOnlyCover();
 }
 
 // ── Viewer session tracking (console "online pull" list) ──────────────────
@@ -1365,6 +1472,45 @@ window.addEventListener('pagehide', () => stopPlaySession('client_stopped', { be
 // The player chooses a layer from its WebRTC receive stats. ppmmx applies
 // the choice through SELECT_LAYER at a keyframe boundary.
 const abrEngine = new ABREngine();
+let playbackVisibilityRevision = 0;
+abrEngine.setPageHidden(document.hidden);
+
+// Low battery is a ceiling, not a pause: keep video playing, just never above
+// 720p. (The Battery Status API is unavailable on some browsers, e.g. iOS
+// Safari, in which case this policy simply does nothing.)
+const LOW_BATTERY_LEVEL = 0.2;
+const LOW_BATTERY_MAX_HEIGHT = 720;
+let batteryManager = null;
+
+function enforceBatteryLayerCap() {
+    if (!abrEngine || !(abrEngine.maxLayerHeight > 0) || abrEngine.pendingTrackId !== null) return;
+    const current = abrEngine.currentTrackId;
+    if (!abrEngine.videoTrackIds.includes(current)) return;
+    if (abrEngine.trackShortSide(current) <= abrEngine.maxLayerHeight) return;
+    const capped = abrEngine.highestAllowedLayer();
+    if (capped === null || capped === current) return;
+    const decision = abrEngine.issueSwitch(capped, 'battery_cap', performance.now());
+    if (!decision) return;
+    abrDowngradeAt = performance.now();
+    switchMediaTrack(capped, ABR_REASON_AUTO_BANDWIDTH);
+}
+
+function applyBatteryPolicy() {
+    const low = !!batteryManager && !batteryManager.charging &&
+        Number(batteryManager.level) <= LOW_BATTERY_LEVEL;
+    abrEngine.setMaxHeight(low ? LOW_BATTERY_MAX_HEIGHT : 0);
+    if (low) enforceBatteryLayerCap();
+}
+
+function initBatteryPolicy() {
+    if (typeof navigator === 'undefined' || typeof navigator.getBattery !== 'function') return;
+    navigator.getBattery().then((battery) => {
+        batteryManager = battery;
+        applyBatteryPolicy();
+        battery.addEventListener('levelchange', applyBatteryPolicy);
+        battery.addEventListener('chargingchange', applyBatteryPolicy);
+    }).catch(() => { /* unavailable / permission denied */ });
+}
 
 function switchMediaTrack(trackId, reason) {
     if (!controlClient) return;
@@ -1387,10 +1533,20 @@ function switchMediaTrack(trackId, reason) {
         previousTrackType = 'audio';
         return;
     }
+    // A device cap (low battery -> 720p) applies to manual picks and initial
+    // switches too, not just the automatic ABR path.
+    if (abrEngine.maxLayerHeight > 0) {
+        const shortSide = abrEngine.trackShortSide(trackId);
+        if (shortSide > abrEngine.maxLayerHeight) {
+            const capped = abrEngine.highestAllowedLayer();
+            if (capped !== null) trackId = capped;
+        }
+    }
     // Leaving audio-only for a video layer: the snapshot is no longer the
     // picture the player should show.
     hideAudioOnlyCover();
     const wasAudioOnly = abrEngine.currentTrackId === abrEngine.audioTrackId;
+    leaveHeavyLagAudio();
     abrEngine.audioOnlyAuto = false;
     if (trackId === abrEngine.currentTrackId && !videoPaused) {
         console.log(`[Main] Ignore redundant layer switch: ${trackId} (${reason})`);
@@ -1571,11 +1727,22 @@ video.addEventListener('waiting', () => {
     // Only count buffering after playback was actually established (a
     // cold-start waiting before the first frame is not a rebuffer) and while
     // video is meant to be showing (a deliberate pause is not a stall).
-    if (firstFrameDecoded && !videoPaused) lagTracker.beginStall();
+    if ((!firstFrameDecoded && firstFrameAt === null) || videoPaused || document.hidden || streamParked) return;
+    lagTracker.beginStall();
+    if (heavyLagTimer === null) {
+        heavyLagTimer = setTimeout(() => {
+            heavyLagTimer = null;
+            if (lagTracker.endStall()) enterHeavyLagAudio();
+        }, HEAVY_LAG_MS + 1);
+    }
 });
 
 video.addEventListener('playing', () => {
     console.log('[Video] State: PLAYING');
+    clearHeavyLagTimer();
+    if (lagTracker.stalledSince !== null && Date.now() - lagTracker.stalledSince > HEAVY_LAG_MS) {
+        enterHeavyLagAudio();
+    }
     if (lagTracker.endStall()) {
         console.log(`[Lag] Rebuffering: ${lagTracker.count} event(s), ${Math.round(lagTracker.durationMs)} ms total`);
     }
@@ -1585,6 +1752,19 @@ video.addEventListener('pause', () => {
     console.log('[Video] State: PAUSED');
     // A deliberate pause (or teardown) is not a stall.
     lagTracker.cancelStall();
+    clearHeavyLagTimer();
+    videoFreezeSince = null;
+});
+
+// Keep the shared media element playing so audio continues in the background.
+// Hidden time should not count as a visible video stall.
+document.addEventListener('visibilitychange', () => {
+    playbackVisibilityRevision++;
+    abrEngine.setPageHidden(document.hidden);
+    if (!document.hidden) return;
+    lagTracker.cancelStall();
+    clearHeavyLagTimer();
+    videoFreezeSince = null;
 });
 
 function showToast(text) {
@@ -1663,7 +1843,7 @@ if (!recordBtn) {
     const stopBtn = document.getElementById("stopPlay");
     if (stopBtn && stopBtn.parentNode) stopBtn.parentNode.insertBefore(recordBtn, stopBtn);
 }
-videoPauseBtn.onclick = () => setMediaPaused('video', !videoPaused);
+videoPauseBtn.onclick = () => apiSetMediaPaused('video', !videoPaused);
 audioPauseBtn.onclick = () => setMediaPaused('audio', !audioPaused);
 // Client-side mute: toggles local playback volume only, independent of
 // audioPauseBtn (which pauses the audio track server-side to save
@@ -2690,11 +2870,13 @@ function startP2PPlayback(decision, generation, playConfig) {
     let handshakeTimer = null;
 
     const fallbackToEdge = (reason) => {
-        if (settled || generation !== readerGeneration) return;
+        if (generation !== readerGeneration || activePlaybackPath !== path ||
+            (settled && !heavyLagAudio)) return;
         settled = true;
         if (verifyTimer) clearTimeout(verifyTimer);
         if (handshakeTimer) clearTimeout(handshakeTimer);
         if (statsInterval) clearInterval(statsInterval);
+        fallbackHeavyLagP2P = null;
         console.warn('[P2P] direct P2P did not play, falling back to edge:', reason);
         try { path.stop('p2p_failed'); } catch { /* best-effort */ }
         activePlaybackPath = null;
@@ -2703,6 +2885,7 @@ function startP2PPlayback(decision, generation, playConfig) {
         // real costTime, or negotiateAndConnect's onError reports the failure.
         startDirectStream(decision.edgeStreamUrl, generation);
     };
+    fallbackHeavyLagP2P = () => fallbackToEdge('video stalled after P2P disconnected');
 
     // Armed only when the transform is actually attached - see
     // p2pSeiZeroDecodeStreak's declaration for why updateStats (not a closure
@@ -2732,8 +2915,7 @@ function startP2PPlayback(decision, generation, playConfig) {
                 clearTimeout(handshakeTimer);
                 handshakeTimer = null;
             }
-            currentMediaStream = stream;
-            video.srcObject = stream;
+            attachPlaybackMedia(stream);
             video.play().catch((err) => {
                 if (err && err.name === 'AbortError') return;
                 console.warn('[P2P] play() after srcObject failed:', err);
@@ -2748,6 +2930,7 @@ function startP2PPlayback(decision, generation, playConfig) {
                 video.requestVideoFrameCallback(() => {
                     if (settled || generation !== readerGeneration) return;
                     settled = true;
+                    lastVideoPlaybackPeer = path.pc;
                     if (firstFrameAt === null) firstFrameAt = Date.now();
                     startupMark('first-frame');
                     if (verifyTimer) clearTimeout(verifyTimer);
@@ -2760,7 +2943,7 @@ function startP2PPlayback(decision, generation, playConfig) {
                 reportPlayOutcome(playConfig, 'p2p');
             }
             const graceMs = Math.max(4000, Number(decision.p2p?.connectTimeoutMs || 0) + 2000);
-            verifyTimer = setTimeout(() => fallbackToEdge('no frame within grace window'), graceMs);
+            if (!settled) verifyTimer = setTimeout(() => fallbackToEdge('no frame within grace window'), graceMs);
         },
         onFailed: (error) => fallbackToEdge(error),
     });
@@ -2790,7 +2973,7 @@ function startRacedPlayback(decision, generation, playConfig) {
             activePlaybackPath = selected;
             activePlaybackPathName = path;
             if (selected.stream && video.srcObject !== selected.stream) {
-                video.srcObject = selected.stream;
+                attachPlaybackMedia(selected.stream);
                 // Assigning srcObject re-runs the element's load algorithm and
                 // leaves it paused. `autoplay` covers the first load; a path
                 // switch (edge -> P2P trial -> back to edge) is a later one, so
@@ -2921,7 +3104,9 @@ function initControlClient(whepUrl, sessionId) {
             if (!layerSelect.disabled){
                 updateLayerSelectUI(tracks, activeId);
             }
-            if (pendingQualityTarget !== null) {
+            if (heavyLagAudio) {
+                syncHeavyLagAudio();
+            } else if (pendingQualityTarget !== null) {
                 const queued = pendingQualityTarget;
                 pendingQualityTarget = null;
                 apiSwitchQuality(queued);
@@ -2964,6 +3149,10 @@ function initControlClient(whepUrl, sessionId) {
             console.log("[UI] Received Track switch:", id);
 
             const currentTrack = abrEngine.trackRegistry[id];
+            if (heavyLagAudio) {
+                if (currentTrack?.type === 'video') lastVideoTrackId = id;
+                return;
+            }
             const wasAudioOnly = previousTrackType === 'audio';
             const isNowVideo = currentTrack && currentTrack.type === 'video';
             
@@ -3275,6 +3464,12 @@ function stopStream() {
         statsInterval = null;
     }
     video.srcObject = null;
+    if (heavyLagAudio) videoPaused = false;
+    heavyLagAudio = null;
+    lastVideoPlaybackPeer = null;
+    fallbackHeavyLagP2P = null;
+    videoFreezeSince = null;
+    clearHeavyLagTimer();
     clearAudioOnlyCover();
     pendingLayerRender = null;
     restoreLayerRenderBuffer();
@@ -3297,17 +3492,30 @@ function stopStream() {
 async function updateStats() {
     // In raced mode the winning leg owns the PeerConnection; in direct mode
     // it's the reader. activePlaybackPath covers both once media is flowing.
-    const pc = (activePlaybackPath && activePlaybackPath.pc) || (reader && reader.pc);
-    if (!pc) return;
-    if (pc.connectionState !== 'connected' && pc.connectionState !== 'checking') return;
+    const pc = playbackPeer();
+    if (pc?.connectionState !== 'connected' && pc?.connectionState !== 'checking') {
+        if (heavyLagAudio) {
+            heavyLagAudio.useLowest = true;
+            heavyLagAudio.pauseSent = false;
+            heavyLagAudio.lowest = undefined;
+            if (activePlaybackPathName === 'p2p') fallbackHeavyLagP2P?.();
+        }
+        checkVideoFreeze(true);
+        return;
+    }
 
     try {
+        if (heavyLagAudio) {
+            if (currentMediaStream) attachPlaybackMedia(currentMediaStream);
+            syncHeavyLagAudio();
+        }
         // Cheap, and the transceivers can change (renegotiation, a track
         // arriving late), so refresh rather than reading once at connect.
         negotiatedCodecs = readNegotiatedCodecs(pc);
 
+        const visibilityRevision = playbackVisibilityRevision;
         const stats = await pc.getStats();
-        if (pc !== ((activePlaybackPath && activePlaybackPath.pc) || (reader && reader.pc))) return;
+        if (pc !== playbackPeer() || visibilityRevision !== playbackVisibilityRevision) return;
         const now = Date.now();
         const deltaTime = (now - lastStats.timestamp) / 1000;
         if (deltaTime <= 0) return;
@@ -3445,12 +3653,14 @@ async function updateStats() {
             lastStats.audioPacketsReceived = audioStats.packetsReceived || 0;
         }
 
+        checkVideoFreeze(abrFps === 0 || pc.connectionState !== 'connected');
+
         // Auto audio-only has no video for StallWatchdog to watch. If Opus
         // also stops arriving, the whole session is stuck, not just the video
         // layer, so use the same full-restart recovery.
         const autoAudioOnly = abrEngine.isAutoMode && abrEngine.audioOnlyAuto &&
             abrEngine.currentTrackId === abrEngine.audioTrackId;
-        if (autoAudioOnly) {
+        if (autoAudioOnly && !heavyLagAudio) {
             if (audioKbps > 0) {
                 audioOnlyZeroKbpsTicks = 0;
             } else if (++audioOnlyZeroKbpsTicks >= 8) {
@@ -3464,13 +3674,15 @@ async function updateStats() {
             audioOnlyZeroKbpsTicks = 0;
         }
 
+        const sameVisibilityInterval = lastStats.visibilityRevision === visibilityRevision;
+        lastStats.visibilityRevision = visibilityRevision;
         lastStats.timestamp = now;
 
         // Video is expected to actually be decoding right now only when
         // it's not deliberately paused and the ABR engine isn't parked on
         // its audio-only track - both of those legitimately read fps=0
         // without being a stall.
-        const isVideoActive = !videoPaused &&
+        const isVideoActive = !videoPaused && !document.hidden &&
             !(abrEngine && abrEngine.currentTrackId === abrEngine.audioTrackId);
         // Until the selected layer's dimensions are actually rendered, this is
         // a switch in progress, not a decode stall. A server ack plus a slow
@@ -3490,6 +3702,7 @@ async function updateStats() {
         // watchdog detects the real stuck-while-receiving scenario.
         if (fps > 0) {
             firstFrameDecoded = true;
+            if (!videoPaused && (abrFps > 0 || lastVideoPlaybackPeer === null)) lastVideoPlaybackPeer = pc;
             // First decoded video frame: report the connection success (with a
             // real costTime) once, for whichever path is on screen. Covers the
             // edge path and the P2P fallback; the P2P leg also reports from its
@@ -3561,23 +3774,30 @@ async function updateStats() {
         } else {
             mediaRttHighStreak = 0;
         }
-        if (abrEngine && typeof abrEngine.update === 'function' && controlClient &&
-            activePlaybackPathName === 'edge' &&
-            controlClient.ws && controlClient.ws.readyState === WebSocket.OPEN) {
-            const abrDecision = abrEngine.update({
-                videoKbps,
-                audioKbps,
-                incomingKbps,
-                fps: abrFps,
-                sourceFps,
-                lossPct: videoLossPct,
-                audioLossPct,
-                hasVideoSample,
-                rttMs: rttMs ?? 0,
-                candidatePairId: networkStats?.id ?? null,
-                isVideoActive,
-                layerSwitchRendering,
-            });
+        const abrSample = {
+            videoKbps,
+            audioKbps,
+            incomingKbps,
+            fps: abrFps,
+            statsFps: Number.isFinite(videoStats?.framesPerSecond)
+                ? videoStats.framesPerSecond : null,
+            sourceFps,
+            sampleSeconds: deltaTime,
+            lossPct: videoLossPct,
+            audioLossPct,
+            hasVideoSample,
+            rttMs: rttMs ?? 0,
+            candidatePairId: networkStats?.id ?? null,
+            isVideoActive,
+            layerSwitchRendering,
+        };
+        const abrPhase = !sameVisibilityInterval ? 'visibility_boundary' :
+            document.hidden ? 'page_hidden' :
+            activePlaybackPathName !== 'edge' ? 'non_edge_path' :
+            !controlClient?.ws || controlClient.ws.readyState !== WebSocket.OPEN
+                ? 'control_disconnected' : 'evaluated';
+        if (abrPhase === 'evaluated') {
+            const abrDecision = abrEngine.update(abrSample);
             if (abrDecision && abrDecision.targetTrackId !== undefined &&
                 abrDecision.targetTrackId !== null &&
                 abrEngine.isAutoMode) {
@@ -3593,7 +3813,6 @@ async function updateStats() {
                 }
             }
         }
-
         // --- 渲染 UI ---
         let html = '';
 
@@ -3687,16 +3906,6 @@ async function updateStats() {
                     title: 'Media-path RTT: the selected WebRTC candidate pair\'s round-trip (viewer <-> edge node, or <-> publisher over P2P). Not the ppcenter clock-sync RTT (TimeSync), which is a different, smaller number.',
                 },
                 'P2P Delay': p2pLabel + (catchUpController.catchingUp ? ' (catching up)' : ''),
-                'Available Incoming Bitrate': {
-                    text: incomingKbps > 0 ? `${incomingKbps.toFixed(0)} kbps` : '—',
-                    title: 'Optional receive bandwidth estimate from the selected WebRTC candidate pair.',
-                },
-                'ABR': {
-                    text: abrEngine
-                        ? `${abrEngine.isAutoMode ? 'auto' : 'manual'}${abrEngine.lastDecision ? ` (${abrEngine.lastDecision}${abrEngine.lastReason ? ':' + abrEngine.lastReason : ''})` : ''}`
-                        : '-',
-                    title: 'Client-side ABR state and last decision from abr-engine.mjs.',
-                }
             };
             html += renderStatGroup('Network', netRows);
         }
@@ -3759,7 +3968,7 @@ function setMediaPaused(kind, paused) {
 }
 
 function updateMediaState(state) {
-    videoPaused = state.video === 'paused';
+    videoPaused = !!heavyLagAudio || state.video === 'paused';
     audioPaused = state.audio === 'paused';
     videoPauseBtn.innerText = videoPaused ? '▶' : '⏸';
     videoPauseBtn.title = videoPaused ? 'Resume Video' : 'Pause Video';
@@ -4150,6 +4359,10 @@ function apiConnectP2P(enabled = true) {
 
 function apiSetMediaPaused(kind, paused = true) {
     const wantPaused = paused !== false;
+    if (kind === 'video' && !wantPaused && heavyLagAudio) {
+        leaveHeavyLagAudio();
+        videoPaused = false;
+    }
     if (controlClient) {
         controlClient.setMediaState({ [kind]: wantPaused ? 'paused' : 'resumed' });
         return wantPaused;
@@ -4234,6 +4447,10 @@ if (typeof window !== 'undefined') {
 // ?appId=&streamName=, or the Stream box's default (the console homepage links
 // here with no params). A partial query string is surfaced as a link error
 // instead.
+// Start the low-battery layer cap as early as possible; it resolves
+// asynchronously and applies to the current and any later session.
+initBatteryPolicy();
+
 (function autoStartFromQuery() {
     if (typeof window !== 'undefined' && window.__PPPLAYER_SDK__) return;
     prefillStreamInput();
@@ -5128,7 +5345,6 @@ class MediaMTXWebRTCReader {
       }
       
       this.sessionUrl = new URL(location, this.conf.url).toString();
-      console.log(`[WHEP] Session URL: ${this.sessionUrl}`);
       
       if (this.queuedCandidates.length > 0) {
         this.#sendLocalCandidates(this.queuedCandidates);
@@ -5310,6 +5526,11 @@ const ABR_CFG = {
     STALL_VIDEO_KBPS_MIN: 20,
     BAD_MEDIA_CONFIRMATIONS: 3,
     GOOD_MEDIA_CONFIRMATIONS: 5,
+    // The browser's framesPerSecond is the decoded FPS shown in Stats.
+    // Compare it with a short average of the source's received-frame rate.
+    UPGRADE_FPS_TOLERANCE: 2,
+    SOURCE_FPS_WINDOW_SECONDS: 5,
+    UPGRADE_SOFT_MISS_TOLERANCE: 1,
     UPGRADE_WITH_ESTIMATE_MS: 10000,
     UPGRADE_STABLE_MS: 25000,
     UPGRADE_TRIAL_MIN_MS: 10000,
@@ -5353,6 +5574,10 @@ class ABREngine {
         // updateMediaState), but must not be auto-resumed by ABR.
         this.audioOnlyAuto = false;
         this.audioHealthySince = null;
+        // 0 = unlimited; set from the Battery Status API (e.g. 720 on low
+        // battery) and intentionally preserved across reset().
+        this.maxLayerHeight = 0;
+        this.hiddenSince = null;
 
         this.reset();
     }
@@ -5381,6 +5606,47 @@ class ABREngine {
     resetCounters() {
         this.goodMediaStreak = 0;
         this.badMediaStreak = 0;
+        this.softUpgradeMisses = 0;
+        this.resetSourceFpsWindow();
+    }
+
+    resetSourceFpsWindow() {
+        this.sourceFpsWindow = [];
+        this.sourceWindowSeconds = 0;
+        this.sourceFpsAverage = null;
+    }
+
+    observeSourceFps(sourceFps, sampleSeconds) {
+        this.sourceFpsWindow.push({
+            seconds: sampleSeconds,
+            frames: sourceFps * sampleSeconds,
+        });
+        this.sourceWindowSeconds += sampleSeconds;
+        while (this.sourceWindowSeconds > ABR_CFG.SOURCE_FPS_WINDOW_SECONDS &&
+            this.sourceFpsWindow.length > 1) {
+            this.sourceWindowSeconds -= this.sourceFpsWindow.shift().seconds;
+        }
+        this.sourceFpsAverage = this.sourceFpsWindow.reduce(
+            (total, sample) => total + sample.frames, 0) / this.sourceWindowSeconds;
+    }
+
+    setPageHidden(hidden) {
+        const now = abrNow();
+        if (hidden) {
+            this.hiddenSince ??= now;
+            this.badMediaStreak = 0;
+            this.audioHealthySince = null;
+            this.resetSourceFpsWindow();
+            return;
+        }
+        if (this.hiddenSince === null) return;
+        if (this.stableSince !== null) {
+            this.stableSince += now - Math.max(this.hiddenSince, this.stableSince);
+        }
+        if (this.upgradeTrial?.confirmedAt != null) {
+            this.upgradeTrial.confirmedAt += now - Math.max(this.hiddenSince, this.upgradeTrial.confirmedAt);
+        }
+        this.hiddenSince = null;
     }
 
     beginSession() {
@@ -5569,6 +5835,43 @@ class ABREngine {
         return abrTrackKbps(this.trackRegistry[trackId]);
     }
 
+    // Short side (the "p" number) of a video layer; 0 when SPS dimensions
+    // have not arrived yet.
+    trackShortSide(trackId) {
+        const track = this.trackRegistry[trackId];
+        if (!track) return 0;
+        const width = Number(track.width) || 0;
+        const height = Number(track.height) || 0;
+        if (width <= 0 || height <= 0) return 0;
+        return Math.min(width, height);
+    }
+
+    // Highest ladder layer whose short side fits the current cap (e.g. 720p
+    // under low battery), or null when the cap is unlimited / no layer fits.
+    highestAllowedLayer() {
+        if (!(this.maxLayerHeight > 0)) return null;
+        let best = null;
+        let bestShort = 0;
+        for (const id of this.videoTrackIds) {
+            const shortSide = this.trackShortSide(id);
+            if (shortSide > 0 && shortSide <= this.maxLayerHeight &&
+                shortSide > bestShort) {
+                best = id;
+                bestShort = shortSide;
+            }
+        }
+        return best;
+    }
+
+    // 0 disables the cap. Kept across reset()/beginSession() so a battery
+    // policy survives a reconnect.
+    setMaxHeight(height) {
+        const next = Math.max(0, Math.round(Number(height) || 0));
+        if (next === this.maxLayerHeight) return;
+        this.maxLayerHeight = next;
+        console.log(`[ABR] Max layer height: ${next > 0 ? `${next}p` : 'unlimited'}`);
+    }
+
     // Downgrades drop two rungs at once: 1440p -> 720p and 1080p -> 360p
     // (and 720p -> 360p when only that one rung remains). Clamp to the
     // lowest layer. Upgrade rollback is separate and returns to the exact
@@ -5672,6 +5975,7 @@ class ABREngine {
 
     // updateStats calls this once per second.
     update(s) {
+        if (this.hiddenSince !== null) return null;
         const now = abrNow();
         // Latch on every high media-RTT sample, including ticks that return
         // early for a pending/settling switch: the stat panel is showing the
@@ -5735,12 +6039,32 @@ class ABREngine {
             return this.evaluateAudioOnlyRecovery(s, now);
         }
 
+        // Device-imposed ceiling (e.g. low battery -> 720p) takes precedence
+        // over normal ABR. Downgrade immediately to the highest allowed layer.
+        if (this.maxLayerHeight > 0) {
+            const currentShortSide = this.trackShortSide(this.currentTrackId);
+            if (currentShortSide > this.maxLayerHeight) {
+                const capped = this.highestAllowedLayer();
+                if (capped !== null && capped !== this.currentTrackId) {
+                    return this.issueSwitch(capped, 'battery_cap', now);
+                }
+            }
+        }
+
         let downgradeReason = 'congestion';
         if (s.hasVideoSample) {
             const rttStable = this.rttStable(s.rttMs);
             const congested = this.rttCongested(s.rttMs);
             this.observeRTT(s.rttMs);
-            const fpsLow = s.sourceFps >= ABR_CFG.SOURCE_FPS_MIN &&
+            const hasSourceFps = Number.isFinite(s.sourceFps) && s.sourceFps > 0;
+            const sampleSeconds = Number.isFinite(s.sampleSeconds) && s.sampleSeconds > 0
+                ? s.sampleSeconds : 1;
+            if (hasSourceFps) {
+                this.observeSourceFps(s.sourceFps, sampleSeconds);
+            } else {
+                this.resetSourceFpsWindow();
+            }
+            const fpsLow = Number.isFinite(s.sourceFps) && s.sourceFps >= ABR_CFG.SOURCE_FPS_MIN &&
                 Number.isFinite(s.fps) && s.fps < s.sourceFps * ABR_CFG.FPS_LOW_RATIO;
             // TCP can queue media without reporting RTP loss. Slower frame
             // arrivals count alongside an RTT spike on the same ICE pair.
@@ -5760,8 +6084,17 @@ class ABREngine {
             if (fpsLow) downgradeReason = 'fps_low';
             else if (stalled) downgradeReason = 'decode_stall';
 
-            const healthy = s.fps > 0 && !mediaBad && rttStable && s.lossPct <= ABR_CFG.LOSS_UPGRADE_PCT;
+            const decodeCaughtUp = hasSourceFps && Number.isFinite(s.statsFps) &&
+                s.statsFps > 0 && s.statsFps >= this.sourceFpsAverage - ABR_CFG.UPGRADE_FPS_TOLERANCE;
+            // A single low interval decoded count can be a stats boundary.
+            // The browser's Stats FPS decides upgrade health; consecutive
+            // low interval counts still trigger the existing downgrade path.
+            const upgradeMediaBad = networkBad || stalled ||
+                (this.upgradeTrial !== null && s.fps === 0);
+            const healthy = decodeCaughtUp && !upgradeMediaBad && rttStable &&
+                s.lossPct <= ABR_CFG.LOSS_UPGRADE_PCT;
             if (healthy) {
+                this.softUpgradeMisses = 0;
                 this.goodMediaStreak++;
                 this.stableSince ??= now;
                 if (s.sourceFps >= ABR_CFG.SOURCE_FPS_MIN) {
@@ -5774,11 +6107,20 @@ class ABREngine {
                 }
             } else {
                 this.goodMediaStreak = 0;
-                this.stableSince = null;
+                // One mildly lossy or jittery stats interval can happen on an
+                // otherwise healthy stream. Keep the observation window, but
+                // require a fresh healthy streak before trying the next layer.
+                const softMiss = decodeCaughtUp && !mediaBad && s.lossPct < ABR_CFG.LOSS_DOWNGRADE_PCT;
+                if (!softMiss || ++this.softUpgradeMisses > ABR_CFG.UPGRADE_SOFT_MISS_TOLERANCE) {
+                    this.stableSince = null;
+                }
+                this.lastReason = mediaBad ? downgradeReason : !hasSourceFps ? 'no_source_fps'
+                    : !decodeCaughtUp ? 'decode_below_source' : !rttStable ? 'rtt_unstable' : 'packet_loss';
             }
         } else {
             this.stableSince = null;
             this.resetCounters();
+            this.lastReason = 'no_video_sample';
         }
 
         const mediaBad = this.badMediaStreak >= ABR_CFG.BAD_MEDIA_CONFIRMATIONS;
@@ -5838,14 +6180,32 @@ class ABREngine {
         }
 
         const target = this.videoTrackIds[activeIndex + 1];
-        if (target === undefined || this.goodMediaStreak < ABR_CFG.GOOD_MEDIA_CONFIRMATIONS ||
-            now - this.startedAt < ABR_CFG.WARMUP_MS || now < this.upgradeBackoffUntil) return null;
+        if (target === undefined) return null;
+        if (this.maxLayerHeight > 0 && this.trackShortSide(target) > this.maxLayerHeight) {
+            this.lastReason = 'battery_cap';
+            return null;
+        }
+        if (now < this.upgradeBackoffUntil) {
+            this.lastReason = 'upgrade_backoff';
+            return null;
+        }
+        if (now - this.startedAt < ABR_CFG.WARMUP_MS) {
+            this.lastReason = 'warmup';
+            return null;
+        }
+        if (this.goodMediaStreak < ABR_CFG.GOOD_MEDIA_CONFIRMATIONS) {
+            this.lastReason ||= 'waiting_for_healthy_samples';
+            return null;
+        }
 
         const videoCost = this.layerCostKbps(target, activeIndex);
         const requiredKbps = (videoCost + Math.max(0, s.audioKbps || 0)) * ABR_CFG.UPGRADE_HEADROOM;
         const hasHeadroom = videoCost > 0 && s.incomingKbps >= requiredKbps;
         const stableMs = hasHeadroom ? ABR_CFG.UPGRADE_WITH_ESTIMATE_MS : ABR_CFG.UPGRADE_STABLE_MS;
-        if (now - this.stableSince < stableMs) return null;
+        if (now - this.stableSince < stableMs) {
+            this.lastReason = 'observing_stable_playback';
+            return null;
+        }
 
         this.upgradeTrial = { from: this.currentTrackId, target, confirmedAt: null };
         return this.issueSwitch(target, hasHeadroom ? 'receiver_capacity' : 'stable_playback', now);

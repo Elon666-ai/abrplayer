@@ -1,6 +1,6 @@
 const CONFIG = {
   DEBUG: true,
-  SCRIPT_VERSION: 'v1.5.2',
+  SCRIPT_VERSION: 'v1.5.12',
   ABR_SWITCH_COOLDOWN_MS: 50000,
   MONITOR_INTERVAL_MS: 2000,
   UPGRADE_PROBE_INTERVAL_MS: 12000,
@@ -59,6 +59,29 @@ const CONFIG = {
   // fresh stats keeps a throttled/background tab or a dead stats channel from
   // being mistaken for a stalled stream.
   MEDIA_STALL_STATS_FRESH_MS: 10000,
+  // Low battery and suspended-page handling. No browser exposes the OS
+  // power-saving flag (Safari has no Battery Status API at all): the battery
+  // level is only readable where the API exists, and everywhere else a page
+  // that is suspended and resumed is the observable low-power signal.
+  BATTERY_LOW_LEVEL: 0.2,
+  // Auto upgrades stop at 720p while the device reports a low, discharging
+  // battery: 1080p/1440p decode is the expensive part of playback, and the
+  // bandwidth probe is a 120 KB burst the ABR does not need while saving power.
+  LOW_POWER_MAX_QUALITY: 'standard',
+  // A missing visibility event is caught by the monitor loop, but the interval
+  // itself is throttled too, so the gap has to be wider than a couple of ticks.
+  PAGE_SUSPEND_GAP_MS: 6000,
+  // Short tab switches are not a suspension; below this the page is left alone.
+  RESUME_MIN_HIDDEN_MS: 3000,
+  RESUME_CHECK_DELAY_MS: 1500,
+  RESUME_MEDIA_GRACE_MS: 4000,
+  // Must cover RESUME_CHECK_DELAY_MS + RESUME_MEDIA_GRACE_MS: the freeze detector
+  // must not turn a just-resumed player into a 360p drop before it is checked.
+  RESUME_STALL_GRACE_MS: 8000,
+  RESUME_REBUILD_COOLDOWN_MS: 15000,
+  // A pause is only the viewer's when it follows a real input gesture; a
+  // programmatic/autoplay/suspension pause must still be resumed on return.
+  USER_PAUSE_INPUT_WINDOW_MS: 5000,
   // Bandwidth probing downloads static same-origin assets only. It is not tied
   // to H.264/HEVC codec choice; codec handling is done by playback errors.
   BANDWIDTH_TEST_URLS: [
@@ -185,6 +208,9 @@ let localAudioOnlySourceStream = null;
 let resolutionMonitorEl = null;
 let resolutionMonitorHandler = null;
 let lastVideoResolution = '';
+let powerMonitorReady = false;
+let resumeCheckTimer = null;
+let resumeVerifyTimer = null;
 
 const ABRState = {
   currentStream: null,
@@ -228,7 +254,21 @@ const ABRState = {
   // remembers which rung already used its retry.
   currentStreamHasPlayed: true,
   errorRetriedStream: null,
-  hevcBackoffUntil: 0
+  hevcBackoffUntil: 0,
+  // Low battery / page lifecycle. `batteryLevel` is a 0..1 fraction when the
+  // Battery Status API exists (not on Safari); `userPaused` keeps a viewer's
+  // own pause from being "recovered" on resume.
+  lowPowerMode: false,
+  batteryLevel: null,
+  batteryCharging: null,
+  userPaused: false,
+  lastUserInputAt: 0,
+  pageHiddenAt: 0,
+  lastResumeHandledAt: 0,
+  lastMonitorTickAt: 0,
+  resumeSeq: 0,
+  resumeGraceUntil: 0,
+  resumeRebuildAt: 0
 };
 
 function getStreamProfile(streamName) {
@@ -636,8 +676,29 @@ function isExpectedPlayRejection(err) {
     const message = String(err && err.message || '').toLowerCase();
     return name === 'aborterror'
         || message.includes('interrupted by a new load request')
-        || message.includes('interrupted by a call to pause')
-        || message.includes("didn't interact with the document");
+        || message.includes('interrupted by a call to pause');
+}
+
+function handlePlayRejection(player, err, context) {
+    if (tcplayer !== player || isExpectedPlayRejection(err)) return;
+    const name = String(err && err.name || '').toLowerCase();
+    const message = String(err && err.message || err || '');
+    const blocked = name === 'notallowederror'
+        || /didn't interact|user gesture|autoplay.*(block|prevent)/i.test(message);
+    if (blocked && !playerMuted) {
+        console.warn(`[PlayerAudio] ${context} blocked by autoplay policy; retrying muted.`);
+        setPlayerMuted(true);
+        try {
+            const retry = player.play && player.play();
+            if (retry && typeof retry.catch === 'function') {
+                retry.catch(retryError => handlePlayRejection(player, retryError, 'muted play retry'));
+            }
+        } catch (retryError) {
+            console.warn(`[PlayerAudio] muted play retry failed: ${retryError && retryError.message || retryError}`);
+        }
+        return;
+    }
+    console.warn(`[PlayerAudio] ${context} rejected: ${message}`);
 }
 
 function cleanupPlayerDom() {
@@ -780,36 +841,39 @@ function mediaStallMs(player) {
     return Date.now() - last;
 }
 
-// A stream that painted once and then stopped delivering video is heavy lag even
-// when the SDK never sent 1009/1010. Drop to the safe rung (360p) immediately
-// instead of waiting for the SDK to exhaust its reconnect budget and report
-// -2004, which is what left auto mode sitting on a frozen 1440p/720p picture.
-function maybeDowngradeForMediaStall() {
-    if (!autoSelectActive || ABRState.isSwitching) return false;
+function downgradeForHeavyLag(stalledMs, detail) {
     const player = tcplayer;
-    if (!player || !player.__abrMediaSeen || !ABRState.currentStreamHasPlayed) return false;
-    if (player.__abrMediaStallHandled) return false;
+    if (!autoSelectActive || ABRState.isSwitching || ABRState.userPaused) return false;
+    if (!player || !ABRState.currentStreamHasPlayed || player.__abrMediaStallHandled) return false;
+    if (stalledMs <= CONFIG.STALL_THRESHOLD_MS) return false;
     if (isAudioOnlyStream(ABRState.currentStream, currentWebrtcUrl)) return false;
-    // A hidden tab throttles the stats interval; no new stats is not a stall.
-    try { if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return false; } catch (e) {}
+    if (!isPageVisible()) return false;
+    if (ABRState.resumeGraceUntil && Date.now() < ABRState.resumeGraceUntil) return false;
     try { if (typeof player.paused === 'function' && player.paused()) return false; } catch (e) {}
-    const lastStats = Number(player.__abrLastStatsAt) || 0;
-    if (!lastStats || Date.now() - lastStats > CONFIG.MEDIA_STALL_STATS_FRESH_MS) return false;
-    const stalledMs = mediaStallMs(player);
-    if (stalledMs < CONFIG.STALL_THRESHOLD_MS) return false;
 
     const target = getStallDowngradeTarget();
     if (!target || target === ABRState.currentStream) return false;
 
-    // One emergency downgrade per player instance: the landing rung takes over
-    // its own monitoring, and a retry of this rung does not loop the drop.
     player.__abrMediaStallHandled = true;
-    console.warn(`[Stall] Heavy lag detected: no video data for ${stalledMs}ms (${ABRState.currentStream})`);
+    const reason = `${stalledMs}ms ${detail}`;
+    console.warn(`[Stall] Heavy lag detected: ${reason} (${ABRState.currentStream})`);
     ABRState.lastStallTime = Date.now();
     markNetworkIssue(`media stall ${stalledMs}ms`);
-    performDowngrade(`Stall > 5000ms (${stalledMs}ms no video data)`, false, 0, target, { emergency: true });
-    if (typeof ApiPostPlayLag === 'function') ApiPostPlayLag(currentWebrtcUrl, stalledMs);
+    const stalledUrl = currentWebrtcUrl;
+    performDowngrade(`Stall > ${CONFIG.STALL_THRESHOLD_MS}ms (${reason})`, false, 0, target, { emergency: true });
+    if (typeof ApiPostPlayLag === 'function') ApiPostPlayLag(stalledUrl, stalledMs);
     return ABRState.isSwitching;
+}
+
+function maybeDowngradeForMediaStall() {
+    const player = tcplayer;
+    if (!player) return false;
+    const now = Date.now();
+    if (player.__abrBufferingSince && downgradeForHeavyLag(now - player.__abrBufferingSince, 'buffering')) return true;
+    // A hidden or suspended tab can stop emitting stats without a video stall.
+    if (!player.__abrMediaSeen || !player.__abrLastStatsAt
+        || now - player.__abrLastStatsAt > CONFIG.MEDIA_STALL_STATS_FRESH_MS) return false;
+    return downgradeForHeavyLag(mediaStallMs(player), 'without new video data');
 }
 
 // playback was not running even though media arrived: ask the element to play
@@ -818,12 +882,207 @@ function forcePlayerPlayback(player) {
     try {
         const playResult = player.play && player.play();
         if (playResult && typeof playResult.catch === 'function') {
-            playResult.catch(err => {
-                const message = err && err.message ? err.message : String(err || '');
-                console.warn(`[PlayerAudio] play retry rejected: ${message}`);
-            });
+            playResult.catch(err => handlePlayRejection(player, err, 'play retry'));
         }
     } catch (e) {}
+}
+
+/* ------------------------
+   Low battery and page suspension
+   ------------------------
+   `visibilitychange` / `pagehide` / `pageshow` plus a monitor-loop gap are the
+   only low-power signals available on iOS, where Safari suspends the page when
+   the screen locks (Low Power Mode forces a 30 s auto-lock). Battery events are
+   used only where the Battery Status API exists. On resume the player is not
+   trusted: a paused element is resumed, and an instance whose video counters
+   stop moving is rebuilt on the SAME rung (what a manual re-pick would do)
+   instead of waiting for a frozen frame or a `-2004`. */
+function isPageVisible() {
+    try { return typeof document === 'undefined' || document.visibilityState !== 'hidden'; } catch (e) { return true; }
+}
+
+// The ceiling is an ABR policy, not a global player restriction: a manual pick
+// is the viewer's choice and must survive a low battery untouched.
+function enforceLowPowerQualityCap(reason) {
+    if (!autoSelectActive || !ABRState.lowPowerMode) return false;
+    if (ABRState.isSwitching) return false;
+    const currentIndex = getCurrentStreamIndex();
+    if (currentIndex < 0) return false;
+    const currentRank = getQualityRank(STREAM_LADDER[currentIndex]);
+    const capRank = getQualityRank(CONFIG.LOW_POWER_MAX_QUALITY);
+    if (capRank < 0 || currentRank <= capRank) return false;
+    const targetStream = getPreferredStreamForQuality(CONFIG.LOW_POWER_MAX_QUALITY);
+    if (!targetStream || targetStream === ABRState.currentStream) return false;
+    console.warn(`[ABR] LOW POWER CAP: ${ABRState.currentStream} -> ${targetStream} (${reason}).`);
+    performDowngrade(`low power cap (${reason})`, false, 0, targetStream, { emergency: true });
+    return true;
+}
+
+function setLowPowerMode(active, reason) {
+    if (ABRState.lowPowerMode === active) return;
+    ABRState.lowPowerMode = active;
+    if (active) {
+        ABRState.consecutiveHighCount = 0;
+        console.warn(`[Power] Low power mode ON (${reason}); ABR mode pauses the bandwidth probe and caps playback at 720p (manual picks are not capped).`);
+        enforceLowPowerQualityCap(`low power on: ${reason}`);
+    } else {
+        console.log(`[Power] Low power mode OFF (${reason}).`);
+    }
+}
+
+function applyBatteryState(battery, reason) {
+    if (!battery) return;
+    const level = Number(battery.level);
+    const charging = !!battery.charging;
+    ABRState.batteryLevel = Number.isFinite(level) ? level : null;
+    ABRState.batteryCharging = charging;
+    const pct = ABRState.batteryLevel === null ? '?' : `${Math.round(ABRState.batteryLevel * 100)}%`;
+    console.log(`[Power] battery level=${pct} charging=${charging ? 'yes' : 'no'} (${reason})`);
+    setLowPowerMode(ABRState.batteryLevel !== null && !charging && ABRState.batteryLevel <= CONFIG.BATTERY_LOW_LEVEL,
+        `battery ${pct}, charging=${charging ? 'yes' : 'no'}`);
+}
+
+function initPowerMonitor() {
+    if (powerMonitorReady) return;
+    powerMonitorReady = true;
+    try {
+        if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+            document.addEventListener('visibilitychange', function () {
+                if (document.visibilityState === 'hidden') recordPageHidden('visibilitychange');
+                else handlePageResume('visibilitychange');
+            });
+        }
+        if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+            window.addEventListener('pagehide', function () { recordPageHidden('pagehide'); });
+            window.addEventListener('pageshow', function (event) {
+                if (event && event.persisted) handlePageResume('pageshow(persisted)');
+                else if (isPageVisible()) handlePageResume('pageshow');
+            });
+        }
+        // Distinguishes a viewer's own pause from the pause a suspended page
+        // gets: only a recent pointer/key/touch input counts as intent.
+        ['pointerdown', 'keydown', 'touchstart'].forEach(function (evt) {
+            if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+                document.addEventListener(evt, function () {
+                    ABRState.lastUserInputAt = Date.now();
+                }, { passive: true });
+            }
+        });
+    } catch (e) {}
+    let battery = null;
+    try {
+        battery = typeof navigator !== 'undefined' && typeof navigator.getBattery === 'function'
+            ? navigator.getBattery()
+            : null;
+    } catch (e) { battery = null; }
+    if (battery && typeof battery.then === 'function') {
+        battery.then(function (b) {
+            if (!b) return;
+            applyBatteryState(b, 'initial');
+            ['levelchange', 'chargingchange'].forEach(function (evt) {
+                try { b.addEventListener(evt, function () { applyBatteryState(b, evt); }); } catch (e) {}
+            });
+        }).catch(function () {});
+    } else {
+        console.log('[Power] Battery Status API unavailable (iOS Safari has none); page suspension is the only low-power signal.');
+    }
+}
+
+function recordPageHidden(reason) {
+    ABRState.pageHiddenAt = Date.now();
+    console.log(`[Power] Page hidden (${reason}); stream=${ABRState.currentStream || '-'}, switching=${ABRState.isSwitching ? 'yes' : 'no'}.`);
+}
+
+function handlePageResume(reason, hiddenForOverride) {
+    if (!isPageVisible()) return;
+    const hiddenAt = Number(ABRState.pageHiddenAt) || 0;
+    const hiddenFor = Number(hiddenForOverride) || (hiddenAt ? Date.now() - hiddenAt : 0);
+    if (hiddenFor < CONFIG.RESUME_MIN_HIDDEN_MS) {
+        ABRState.pageHiddenAt = 0;
+        return;
+    }
+    const now = Date.now();
+    // visibilitychange and the monitor-loop gap can both observe the same
+    // suspension; only handle it once.
+    if (now - (Number(ABRState.lastResumeHandledAt) || 0) < 1000) return;
+    ABRState.lastResumeHandledAt = now;
+    ABRState.pageHiddenAt = 0;
+    // The next monitor tick must not look like a second suspension.
+    ABRState.lastMonitorTickAt = now;
+    ABRState.resumeSeq += 1;
+    ABRState.resumeGraceUntil = now + CONFIG.RESUME_STALL_GRACE_MS;
+    console.log(`[Power] Page visible again after ${hiddenFor} ms (${reason}); checking playback.`);
+    pauseAbrBandwidthProbe('page resume');
+    if (!tcplayer) return;
+    if (ABRState.isSwitching) {
+        // The switch watchdog owns this attempt and already extends or rebuilds
+        // it without the monitor loop; do not race it.
+        return;
+    }
+    if (resumeCheckTimer) clearTimeout(resumeCheckTimer);
+    if (resumeVerifyTimer) { clearTimeout(resumeVerifyTimer); resumeVerifyTimer = null; }
+    const seq = ABRState.resumeSeq;
+    resumeCheckTimer = setTimeout(function () {
+        resumeCheckTimer = null;
+        checkPlaybackAfterResume(seq, hiddenFor);
+    }, CONFIG.RESUME_CHECK_DELAY_MS);
+}
+
+function checkPlaybackAfterResume(seq, hiddenFor) {
+    if (seq !== ABRState.resumeSeq) return;
+    if (!isPageVisible()) return;
+    const player = tcplayer;
+    if (!player) return;
+    if (ABRState.isSwitching) return;
+    if (typeof player.paused === 'function' && player.paused()) {
+        if (ABRState.userPaused) {
+            console.log('[Power] Page resumed while the viewer had paused playback; leaving it paused.');
+            return;
+        }
+        console.warn('[Power] Player is paused after the page resumed; resuming playback.');
+        forcePlayerPlayback(player);
+    }
+    if (isAudioOnlyStream(ABRState.currentStream, currentWebrtcUrl)) {
+        // No video counters to judge; a dead audio track surfaces as a player
+        // error and goes through scheduleAudioOnlyReconnect().
+        return;
+    }
+    const snapshot = {
+        frames: Number(player.__abrLastVideoFrames) || 0,
+        bytes: Number(player.__abrLastVideoBytes) || 0
+    };
+    if (snapshot.frames <= 0 && snapshot.bytes <= 0) {
+        console.log('[Power] No video counters to compare after resume; leaving the player as it is.');
+        return;
+    }
+    const generation = playerGeneration;
+    resumeVerifyTimer = setTimeout(function () {
+        resumeVerifyTimer = null;
+        if (generation !== playerGeneration || tcplayer !== player || seq !== ABRState.resumeSeq) return;
+        if (!isPageVisible() || ABRState.isSwitching) return;
+        const frames = Number(player.__abrLastVideoFrames) || 0;
+        const bytes = Number(player.__abrLastVideoBytes) || 0;
+        if (frames > snapshot.frames || bytes > snapshot.bytes) {
+            console.log(`[Power] Video is flowing again after resume (frames ${frames}, bytes ${bytes}).`);
+            return;
+        }
+        rebuildAfterResume(hiddenFor);
+    }, CONFIG.RESUME_MEDIA_GRACE_MS);
+}
+
+function rebuildAfterResume(hiddenFor) {
+    if (ABRState.isSwitching) return;
+    // Manual picks are the viewer's choice; only auto mode carries a watchdog
+    // that can own the rebuild, so leave a manual stream alone.
+    if (!autoSelectActive) return;
+    const now = Date.now();
+    if (now - (Number(ABRState.resumeRebuildAt) || 0) < CONFIG.RESUME_REBUILD_COOLDOWN_MS) return;
+    const target = ABRState.currentStream;
+    if (!target) return;
+    ABRState.resumeRebuildAt = now;
+    console.warn(`[ABR] No video after the page resumed (hidden ${hiddenFor} ms); rebuilding ${target} on the same rung.`);
+    ABRState.isSwitching = true;
+    safeSwitchToStream(target, 'resume');
 }
 
 function resetSwitchStallState(streamName) {
@@ -1189,6 +1448,13 @@ async function maybeProbeAndUpgrade() {
         ABRState.consecutiveHighCount = 0;
         return;
     }
+    if (ABRState.lowPowerMode) {
+        // Saving power: no probe burst and no climb while the battery is low.
+        // Stall/error paths still downgrade without a probe.
+        logAbrProbeProgress('[BW] Probe paused while low power mode is on.');
+        ABRState.consecutiveHighCount = 0;
+        return;
+    }
 
     const currentIndex = getCurrentStreamIndex();
     if (currentIndex < 0) {
@@ -1226,12 +1492,15 @@ async function maybeProbeAndUpgrade() {
 
     let kbps = null;
     const previousKbps = ABRState.probedBandwidthKbps;
+    const probePlayer = tcplayer;
+    const probeStream = ABRState.currentStream;
     ABRState.probeInFlight = true;
     try {
         kbps = await probeAvailableBandwidth();
     } finally {
         ABRState.probeInFlight = false;
     }
+    if (tcplayer !== probePlayer || ABRState.currentStream !== probeStream || ABRState.isSwitching) return;
     if (kbps === null || kbps <= 0) return;
 
     if (!audioOnly && checkCooldown()) {
@@ -1407,6 +1676,10 @@ function performUpgrade(targetStream, reason) {
 
     const targetIndex = STREAM_LADDER.findIndex(s => s.name === targetStream);
     const targetRank = getQualityRank(STREAM_LADDER[targetIndex]);
+    if (ABRState.lowPowerMode && targetRank > getQualityRank(CONFIG.LOW_POWER_MAX_QUALITY)) {
+        console.log(`[ABR] Upgrade to ${targetStream} blocked by low power mode (cap ${CONFIG.LOW_POWER_MAX_QUALITY}).`);
+        return;
+    }
     if (targetStream && targetIndex >= 0 && targetRank === currentRank + 1) {
         console.log(`[ABR] UPGRADE triggered! Reason: ${reason}. ${ABRState.currentStream} -> ${targetStream}`);
         ABRState.isSwitching = true;
@@ -1483,10 +1756,23 @@ function destroyPlayer() {
 
 function attachPlayer(options) {
   playerGeneration += 1;
+  // Idempotent; main.js also calls this at startup. It is here so a standalone
+  // abrplayer.js usage (or a page that never runs main.js) still gets the
+  // battery/page-suspension handling.
+  if (typeof initPowerMonitor === 'function') initPowerMonitor();
   // A freshly attached player has not painted yet. If it dies before its first
   // frame the ABR retries the same rung once (manual behaviour) instead of
   // dropping a level.
   ABRState.currentStreamHasPlayed = false;
+  // The first auto start is a start, not an idle player. On a weak link Safari
+  // can hold a WebRTC attach that never paints and never raises a fatal error;
+  // supervising it like an ABR switch is what retries it instead of leaving the
+  // embed on a dead attempt. Manual picks stay unsupervised.
+  const superviseInitialStart = !!options.initialStart && autoSelectActive;
+  if (superviseInitialStart) {
+    ABRState.isSwitching = true;
+    console.log(`[ABR] Supervising the initial ${ABRState.currentStream || 'auto'} start (${CONFIG.SWITCH_START_TIMEOUT_MS} ms window).`);
+  }
   // When handing over to audio-only, capture the frame that is still on screen
   // before destroyPlayer() tears the video element down.
   if (options.audioOnly && tcplayer && typeof captureAndStoreSnapshot === 'function') {
@@ -1494,7 +1780,12 @@ function attachPlayer(options) {
   }
   destroyPlayer();
   applyCanvasLayout(currentCanvasProfile);
-  createVideoElementIfMissing();
+  const videoElement = createVideoElementIfMissing();
+  if (videoElement) {
+    videoElement.muted = playerMuted;
+    videoElement.defaultMuted = playerMuted;
+    videoElement.volume = getPlayerVolume();
+  }
   // Keep the cover on top of the freshly created player until it paints.
   if (typeof reattachFrozenFrame === 'function') reattachFrozenFrame();
 
@@ -1511,6 +1802,7 @@ function attachPlayer(options) {
   
   const cfg = {
     autoplay: true,
+    muted: playerMuted,
     webrtcConfig: {
       // TXLivePlayer reports -2004 (PLAY_ERR_SERVER_DISCONNECT) only after its
       // own reconnect attempts are exhausted: connectRetryCount retries spaced
@@ -1552,11 +1844,12 @@ function attachPlayer(options) {
   // cumulative counters prove new frames arrived.
   player.__abrMediaSeen = false;
   player.__abrMediaStallHandled = false;
+  player.__abrBufferingSince = 0;
   player.__abrLastStatsAt = 0;
   player.__abrLastVideoAt = 0;
   player.__abrLastVideoBytes = 0;
   player.__abrLastVideoFrames = 0;
-  armSwitchWatchdog(player);
+  armSwitchWatchdog(player, superviseInitialStart ? 'initial_start' : undefined);
   // A freshly attached player (initial start or an ABR switch) owns the link
   // for the next few seconds; keep the bandwidth probe out of it.
   pauseAbrBandwidthProbe(`player attached for ${ABRState.currentStream || 'start'}`);
@@ -1569,15 +1862,11 @@ function attachPlayer(options) {
           applyPlayerAudioSettings();
           const playResult = player.play && player.play();
           if (playResult && typeof playResult.catch === 'function') {
-              playResult.catch(err => {
-                  if (isExpectedPlayRejection(err)) return;
-                  console.warn(`[PlayerAudio] play request rejected: ${err && err.message ? err.message : err}`);
-              });
+              playResult.catch(err => handlePlayRejection(player, err, 'play request'));
           }
       });
   } catch (e) {}
 
-  let stBuffTime = 0;
   playerHandlers.debug = async function(event) {
     // Ignore events emitted by a player a newer switch already replaced.
     if (tcplayer !== player) return;
@@ -1594,18 +1883,12 @@ function attachPlayer(options) {
               console.log(`[WebRTC] event=${d.code} ${WEBRTC_EVENT_NAMES[d.code] || ''} after ${Date.now() - attachAt} ms (${ABRState.currentStream || 'stream'})`);
           }
       }
-      if (d.code === 1009) {
-          stBuffTime = Date.now();
-      } 
-      else if (d.code === 1010) {
-          let buffTime = Date.now() - stBuffTime;
-          if (buffTime > CONFIG.STALL_THRESHOLD_MS) {
-              console.warn(`[Stall] Heavy lag detected: ${buffTime}ms`);
-              ABRState.lastStallTime = Date.now();
-              markNetworkIssue(`stall ${buffTime}ms`);
-              performDowngrade(`Stall > 5000ms (${buffTime}ms)`, false, 0, getStallDowngradeTarget());
-              ApiPostPlayLag(currentWebrtcUrl, buffTime);
-          }
+      if (d.code === 1009 && !player.__abrBufferingSince) {
+          player.__abrBufferingSince = Date.now();
+      } else if (d.code === 1010 && player.__abrBufferingSince) {
+          const stalledMs = Date.now() - player.__abrBufferingSince;
+          player.__abrBufferingSince = 0;
+          downgradeForHeavyLag(stalledMs, 'buffering');
       }
     } catch(e){}
   };
@@ -1654,8 +1937,20 @@ function attachPlayer(options) {
         // Ignore events emitted by a player a newer switch already replaced.
         if (tcplayer !== player) return;
         if (evt === 'play') {
+          ABRState.userPaused = false;
           startPlayTime = Date.now();
+        } else if (evt === 'pause') {
+          // Only a pause right after a real input is the viewer's own: Safari
+          // pauses media while suspending the page and may deliver that pause
+          // before the visibility event, so "page looks visible" is not enough.
+          if (isPageVisible() && !ABRState.isSwitching
+              && Date.now() - (Number(ABRState.lastUserInputAt) || 0) < CONFIG.USER_PAUSE_INPUT_WINDOW_MS) {
+              ABRState.userPaused = true;
+              console.log('[Power] Playback paused by the viewer.');
+          }
         } else if (evt === 'playing') {
+          ABRState.userPaused = false;
+          if (!ABRState.currentStreamHasPlayed) player.__abrBufferingSince = 0;
           clearSwitchWatchdog();
           resetSwitchStallState(null);
           // Playback started: give the new stream an undisturbed window before
@@ -1669,7 +1964,11 @@ function attachPlayer(options) {
           const diffMs = Date.now() - startPlayTime;
           const playback = describePlaybackStream(tcplayer.videoWidth(), tcplayer.videoHeight());
           const sourceSuffix = playback.source && playback.source !== playback.stream ? `, source=${playback.source}` : '';
-          console.log(`[Player] playing stream=${playback.stream}${sourceSuffix}, quality=${playback.quality}, level=${playback.level}, codec=${playback.codec}, resolution=${playback.resolution}, loadTime=${diffMs} ms`);
+          console.log(
+            `[Player] playing stream=${playback.stream}${sourceSuffix}, quality=${playback.quality}, level=${playback.level}, codec=${playback.codec}, %cresolution=${playback.resolution}%c, loadTime=${diffMs} ms`,
+            'font-size: 16px; font-weight: bold;',
+            ''
+          );
           if (typeof notifyPlaySuccess === 'function') {
               notifyPlaySuccess({
                   stream: playback.stream,
@@ -1748,6 +2047,10 @@ function attachPlayer(options) {
                     scheduleAudioOnlyReconnect(`Player Error Code: ${errCode}`);
                     return;
                 }
+                if (Number(errCode) === -2004) {
+                    const bufferingMs = player.__abrBufferingSince ? Date.now() - player.__abrBufferingSince : 0;
+                    if (downgradeForHeavyLag(Math.max(bufferingMs, mediaStallMs(player)), 'before connection failure')) return;
+                }
                 // The rung the ABR just switched to never painted: retry it once
                 // the way a viewer would re-pick the same quality, before the
                 // ladder walks down. Let attachPlayer() tear the dead player
@@ -1798,6 +2101,16 @@ function startMonitorLoop() {
     resetAbrCounters();
     
     monitorTimer = setInterval(async () => {
+        const tickAt = Date.now();
+        const lastTickAt = Number(ABRState.lastMonitorTickAt) || 0;
+        ABRState.lastMonitorTickAt = tickAt;
+        if (lastTickAt && tickAt - lastTickAt > CONFIG.PAGE_SUSPEND_GAP_MS && isPageVisible()) {
+            // The interval did not run for a full window: the page was frozen
+            // without a visibility event (or the event was missed). Treat it as
+            // a resume so a zombie player is not left alone.
+            console.warn(`[Power] Monitor loop gap ${tickAt - lastTickAt} ms; treating it as a page resume.`);
+            handlePageResume('timer gap', tickAt - lastTickAt);
+        }
         if (!tcplayer || !autoSelectActive || !ABRState.currentStream) return;
 
         if (ABRState.isSwitching) return;
@@ -1806,6 +2119,10 @@ function startMonitorLoop() {
         // cooldown or a probe. A stream that stopped delivering video lands on
         // 360p here even when the SDK never reported a buffer stall.
         if (maybeDowngradeForMediaStall()) return;
+
+        // Re-apply the ABR-only battery ceiling: a low-battery event during a
+        // switch (or before the player attached) has no rung to cap yet.
+        if (enforceLowPowerQualityCap('monitor tick')) return;
 
         const audioOnly = isAudioOnlyStream(ABRState.currentStream, currentWebrtcUrl);
         if (!audioOnly && checkCooldown()) {
@@ -1861,10 +2178,6 @@ async function safeSwitchToStream(streamKey, switchType = 'manual') {
           return;
       }
   }
-  if (typeof describePlaybackUrlForLog === 'function') {
-      console.log(`[Switch] target URL: ${describePlaybackUrlForLog(url)}`);
-  }
-
   const targetAudioOnly = targetAudioOnlyByName || isAudioOnlyStream(streamKey, url);
   if (!targetAudioOnly) {
       exitLocalAudioOnlyMode();

@@ -306,7 +306,7 @@ async function getWebrtcUrl(stream) {
     try {
         const response = await fetch(url, {
             method: 'GET',
-            headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer dev-token' },
+            headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer 123@VideoStat' },
             cache: 'no-store'
         });
         if (!response.ok) return webrtcUrl;
@@ -334,7 +334,7 @@ async function getWebrtcUrlForPath(path) {
     try {
         const response = await fetch(url, {
             method: 'GET',
-            headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer dev-token' },
+            headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer 123@VideoStat' },
             cache: 'no-store'
         });
         if (!response.ok) return null;
@@ -1042,17 +1042,75 @@ function clearCanvas() {
    API helpers
    ------------------------ */
 let tickRound = 70000;
-async function ApiPostStartPlay() {
-    // Videostat reporting disabled: the original API call is commented out.
-    return;
+async function ApiPostStartPlay(webrtcSource, isSucceed, reason, loadTime, intervalFromLastPlay, canHevc) {
+    try {
+        await initStatApiConfig();
+        if (shouldSkipStatApiPost('play/start')) return;
+        tickRound++;
+        const profile = currentCanvasProfile;
+        const response = await fetch(statApiURL(CONFIG_API.API_START_PLAY_URL), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer 123@VideoStat' },
+            body: JSON.stringify({
+                "gameTypeId": "pick2win10001",
+                "gameUserId": "TEST1000",
+                "gameRound": `Round2025120${tickRound}`,
+                "streamName": getStreamNameFromUrl(webrtcSource),
+                "cdnName": getDomainFromUrlRegex(webrtcSource),
+                "protocol": "webrtc",
+                "quality": profile.quality,
+                "canHevc": canHevc,
+                "userAgent": navigator.userAgent,
+                "isSucceed": isSucceed,
+                "reason": reason,
+                "intervalFromLastPlay": intervalFromLastPlay,
+                "waitMiliTime": loadTime,
+                "retryCount": 0
+            })
+        });
+        if (!response.ok) throw new Error(`HTTP error: ${response.status}`);
+        await response.json();
+    } catch (err) { console.error('ApiPostStartPlay error', err && err.message); }
 }
 
-async function ApiPostEndPlay() {
-    // Videostat reporting disabled: the original API call is commented out.
-    return;
+async function ApiPostEndPlay(webrtcSource, playDuration) {
+    try {
+        await initStatApiConfig();
+        if (shouldSkipStatApiPost('play/end')) return;
+        const response = await fetch(statApiURL(CONFIG_API.API_STOP_PLAY_URL), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer 123@VideoStat' },
+            body: JSON.stringify({
+                "gameTypeId": "pick2win10001",
+                "gameUserId": "TEST1000",
+                "gameRound": `Round2025120${tickRound}`,
+                "streamName": getStreamNameFromUrl(webrtcSource),
+                "cdnName": getDomainFromUrlRegex(webrtcSource),
+                "playDuration": playDuration
+            })
+        });
+        if (!response.ok) throw new Error(`HTTP error: ${response.status}`);
+        await response.json();
+    } catch (err) { console.error('ApiPostEndPlay error', err && err.message); }
 }
 
-async function ApiPostPlayLag() {
-    // Videostat reporting disabled: the original API call is commented out.
-    return;
+async function ApiPostPlayLag(webrtcSource, lagDuration) {
+    try {
+        await initStatApiConfig();
+        if (shouldSkipStatApiPost('lag')) return;
+        const response = await fetch(statApiURL(CONFIG_API.API_PLAY_LAG_URL), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer 123@VideoStat' },
+            body: JSON.stringify({
+                "gameTypeId": "pick2win10001",
+                "gameUserId": "TEST1000",
+                "gameRound": `Round2025120${tickRound}`,
+                "streamName": getStreamNameFromUrl(webrtcSource),
+                "cdnName": getDomainFromUrlRegex(webrtcSource),
+                "lagDuration": lagDuration
+            })
+        });
+        if (!response.ok) throw new Error(`HTTP error: ${response.status}`);
+        await response.json();
+    } catch (err) { console.error('ApiPostPlayLag error', err && err.message); }
 }
