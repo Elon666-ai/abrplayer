@@ -375,9 +375,10 @@ function emitEmbedEvent(type, extra) {
    the player emits 'onSuccess'; when it cannot start (missing URL, player
    init/play failure, fatal error, or no first frame before the timeout) it
    emits 'onError'. If the browser requires a tap, it emits
-   'onAutoplayBlocked' and waits for the tap before 'onSuccess'. These events
-   carry the same requestId so the parent can match them to the command it
-   sent. Mute changes emit 'onMute'. */
+   'onAutoplayBlocked' and also reports 'onSuccess' so the parent can enter
+   while the live preview is loading. That success has autoplayBlocked: true
+   and playbackStarted: false; a later tap does not send a second success for
+   the same request. Mute changes emit 'onMute'. */
 
 const PLAY_RESULT_TIMEOUT_MS = 20000;
 const PPCDN_RESULT_TIMEOUT_MS = 30000;
@@ -455,8 +456,8 @@ function notifyPlaySuccess(info) {
   playResultSettled = true;
   clearPlayResultTimer();
   clearPpcdnStartPoll();
-  lastPlayStatus = 'playing';
-  // A successful start means the new player is painting: reveal it.
+  lastPlayStatus = info && info.autoplayBlocked ? 'autoplay-blocked' : 'playing';
+  // Reveal either the playing video or the live preview behind a blocked player.
   if (typeof unfreezeLastFrame === 'function') unfreezeLastFrame();
   const payload = playResultPayload(Object.assign({ phase: 'playback' }, info || {}));
   if (recovered) payload.recovered = true;
@@ -480,12 +481,19 @@ function notifyPlayFailure(info) {
 function notifyAutoplayBlocked(info) {
   updateLivePreview(pageSiteName, pageViewName, selectedQualityLevel());
   if (playResultSettled) return;
-  // The player is attached but Safari requires a gesture. Leave this request
-  // pending so its onSuccess is delivered when the viewer taps the picture.
-  clearPlayResultTimer();
+  // Safari requires a gesture for video. Let the parent enter the game while
+  // the live preview loads, without claiming that media playback has started.
+  const requestId = activePlayRequestId;
   const payload = playResultPayload(Object.assign({ phase: 'playback', reason: 'autoplay-blocked' }, info || {}));
   console.warn(`[Embed] onAutoplayBlocked request=${payload.requestId} trigger=${payload.trigger}`);
   emitEmbedEvent('onAutoplayBlocked', payload);
+  if (playResultSettled || activePlayRequestId !== requestId) return;
+  notifyPlaySuccess(Object.assign({}, info || {}, {
+    phase: 'autoplay-blocked',
+    reason: 'autoplay-blocked',
+    autoplayBlocked: true,
+    playbackStarted: false
+  }));
 }
 
 function notifyMuteChange(muted) {

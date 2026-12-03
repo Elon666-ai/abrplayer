@@ -324,7 +324,7 @@ frame.contentWindow.postMessage({
   } else if (msg.type === 'abrplayer:state') {
     console.log(msg.site, msg.view, msg.quality, msg.cdn); // requestId matches the command
   } else if (msg.type === 'onSuccess') {
-    console.log('playing', msg.stream, msg.resolution, msg.requestId);
+    console.log(msg.autoplayBlocked ? 'autoplay blocked; enter with preview' : 'playing', msg.stream, msg.resolution, msg.requestId);
   } else if (msg.type === 'onAutoplayBlocked') {
     console.log('tap required to play', msg.requestId);
   } else if (msg.type === 'onError') {
@@ -337,8 +337,8 @@ frame.contentWindow.postMessage({
           <table class="api-doc-table">
             <thead><tr><th>Event</th><th>Fields</th><th>Description</th></tr></thead>
             <tbody>
-              <tr><td><code>onSuccess</code></td><td><code>requestId</code>, <code>trigger</code>, <code>stream</code>, <code>streamSource</code>, <code>quality</code>, <code>resolution</code>, <code>codec</code>, <code>loadTimeMs</code>, <code>site</code>, <code>view</code>, <code>cdn</code></td><td>Playback started; emitted once per attempt. <code>source</code> is always <code>abrplayer</code>; the actual source stream name is in <code>streamSource</code>.</td></tr>
-              <tr><td><code>onAutoplayBlocked</code></td><td><code>requestId</code>, <code>trigger</code>, <code>stream</code>, <code>reason</code></td><td>The browser requires a tap to play, such as Safari in Low Power Mode. Tapping the picture retries playback; <code>onSuccess</code> follows when playback starts.</td></tr>
+              <tr><td><code>onSuccess</code></td><td><code>requestId</code>, <code>trigger</code>, <code>stream</code>, <code>streamSource</code>, <code>quality</code>, <code>resolution</code>, <code>codec</code>, <code>loadTimeMs</code>, <code>site</code>, <code>view</code>, <code>cdn</code>; when blocked: <code>autoplayBlocked</code>, <code>playbackStarted</code></td><td>Playback started, or autoplay was blocked and the game may enter with the live preview loading. The blocked result has <code>autoplayBlocked: true</code> and <code>playbackStarted: false</code>. Emitted once per attempt.</td></tr>
+              <tr><td><code>onAutoplayBlocked</code></td><td><code>requestId</code>, <code>trigger</code>, <code>stream</code>, <code>reason</code></td><td>The browser requires a tap to play, such as Safari in Low Power Mode. The same request also gets <code>onSuccess</code> for game entry; tapping retries video playback without a second success event.</td></tr>
               <tr><td><code>onError</code></td><td><code>requestId</code>, <code>trigger</code>, <code>phase</code>, <code>reason</code>, <code>message</code>, optional <code>code</code> / <code>stream</code></td><td>Playback could not start (no URL, init/play failure, fatal player error) or a control command failed (<code>phase: 'command'</code>). Fires at most once per attempt, including a 20s no-first-frame timeout.</td></tr>
               <tr><td><code>onMute</code></td><td><code>muted</code></td><td>Mute state changed (command or player button). When the player starts with <code>muted=1</code>, the initial muted state is also emitted once the control channel is ready.</td></tr>
             </tbody>
@@ -370,9 +370,9 @@ frame.contentWindow.postMessage({
     
     <script src="./js/v3/utils.js?v=1.0.16"></script>
     <script src="./js/v3/abrplayer.js?v=1.5.13"></script>
-    <script src="./js/ppcdn/ppcdn.js?v=1.0.44"></script>
+    <script src="./js/ppcdn/ppcdn.js?v=1.0.45"></script>
     <script src="./js/v3/live-preview.js?v=4"></script>
-    <script src="./js/v3/main.js?v=1.0.38"></script>
+    <script src="./js/v3/main.js?v=1.0.39"></script>
 
     <!-- <script src="./js/main-v1.0.3.js"></script> -->
   </body>

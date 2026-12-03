@@ -27,7 +27,7 @@ http://127.0.0.1:8080/
 普通播放页进入后自动静音播放，点击音量按钮可开启声音；从 Manual Play 或 API Document 切回 Auto Play 也会立即播放当前选择。
 进入普通页面或单路游戏 iframe 时会先请求当前现场、视角的无声直播预览图，即使首次访问也可显示。预览约每秒更新 5 帧，视频起播后自动收起。iOS Safari 低电量模式下可继续观看预览，也可点击画面重试播放。预览帧超过 1.5 秒未更新时会清空。
 
-内嵌单路播放器带 `autoplay=1` 时同时尝试自动静音播放视频。纯音频档、手动流地址和 multipusher 的 `preview=grid` 使用各自的播放界面。预览图片不会触发视频的 `onSuccess`。
+内嵌单路播放器带 `autoplay=1` 时同时尝试自动静音播放视频。纯音频档、手动流地址和 multipusher 的 `preview=grid` 使用各自的播放界面。仅预览图片正常显示不会触发 `onSuccess`；若浏览器明确阻止自动播放，则回传带 `autoplayBlocked: true`、`playbackStarted: false` 的 `onSuccess`，方便游戏先进入。
 
 预览接口为 `GET /api/play/live-preview.jpg?site=demo1&view=fwh`。前端按约 5 FPS 请求 JPEG；所有现场和视角均在首次预览请求时按需启动 FFmpeg 截图任务。同一现场和视角的观看者共用最新画面，空闲 60 秒后停止。截图优先使用 standard 档，断开后尝试 economic。部署时需同时更新后端和播放器；Docker 镜像已包含 FFmpeg，独立运行后端时需将 `ffmpeg` 加入 PATH。
 
@@ -101,8 +101,8 @@ frame.contentWindow.postMessage({ action: 'setQuality', quality: 'economic' }, '
 | --- | --- |
 | `abrplayer:ready` | 播放器初始化完成，父页面可以开始发送控制消息。 |
 | `abrplayer:state` | 每次应用 site/view/quality/cdn 变化后回传当前状态（`site`、`view`、`quality`、`cdn`、`muted`、`mode`），并带本次命令的 `requestId`。 |
-| `onSuccess` | 播放成功（真正开始播放）时回传一次，带 `requestId`、`trigger`、`stream`、`streamSource`、`quality`、`resolution`、`codec`、`loadTimeMs`。`source` 始终是 `abrplayer`，实际起播的源流名在 `streamSource`。弱网下首次起播可能先超时（父页面已收到 `onError`），随后播放器重连成功；这种“迟到”的 `onSuccess` 仍会回传，并带 `recovered: true`，父页面应据此撤掉错误态。 |
-| `onAutoplayBlocked` | 浏览器要求用户点击播放时回传，带 `requestId`、`trigger`、`stream`、`reason: 'autoplay-blocked'`。用户点击画面后仍以同一 `requestId` 回传 `onSuccess`。 |
+| `onSuccess` | 真正开始播放时回传一次，带 `requestId`、`trigger`、`stream`、`streamSource`、`quality`、`resolution`、`codec`、`loadTimeMs`。浏览器阻止自动播放时也会回传一次，带 `phase: 'autoplay-blocked'`、`autoplayBlocked: true`、`playbackStarted: false`，表示可以进入游戏，但视频尚未播放。`source` 始终是 `abrplayer`，实际起播的源流名在 `streamSource`。弱网超时后重连成功仍会补发带 `recovered: true` 的成功事件。 |
+| `onAutoplayBlocked` | 浏览器要求用户点击播放时回传，带 `requestId`、`trigger`、`stream`、`reason: 'autoplay-blocked'`；随后同一请求回传上述 `onSuccess`。用户点击画面后重试播放，不重复回传 `onSuccess`。 |
 | `onError` | 播放失败时回传一次，带 `requestId`、`trigger`、`phase`、`reason`、`message`；控制消息本身执行失败时为 `phase: 'command'`。 |
 | `onMute` | 静音状态变化时回传，带 `muted`；以 `muted=1` 起播时，控制通道就绪后会补发一次初始静音状态。 |
 
@@ -406,7 +406,7 @@ SDK 重连预算与 `-2004`（v1.0.30）：`-2004` 是 TXLivePlayer 的 `PLAY_ER
 ## ppcdn 线路 ABR
 
 `cdn=ppcdn` 时换层完全由 `abrplayer/js/ppcdn/pplayer-sdk.js` 内部的客户端 ABR
-完成（v1.0.44 同步自本地 pplayer 工作区，打包在 SDK 里的 `abr-engine.mjs`），页面不再
+完成（v1.0.45 同步自本地 pplayer 工作区，打包在 SDK 里的 `abr-engine.mjs`），页面不再
 叠加第二套 ABR 算法（原来的 `js/ppcdn/ppcdn-abr.js` 已删除）：
 
 - 判定信号全部来自 WebRTC 接收统计，不再下载测速资源：媒体 RTT（相对本会话基线
@@ -414,7 +414,7 @@ SDK 重连预算与 `-2004`（v1.0.30）：`-2004` 是 TXLivePlayer 的 `PLAY_ER
   严重、≤0.3% 才算健康）、解码 FPS（低于源 FPS 的 75%）、到达 FPS（TCP 排队时
   帧到达变慢）以及接收端容量估计 `availableIncomingBitrate`；
 - 坏样本连续 3 个才降档（`BAD_MEDIA_CONFIRMATIONS`），好样本连续 5 个才考虑升档；
-  升档用 Stat 面板显示的 `framesPerSecond` 作为解码帧率，与最近约 5 秒收到的视频帧数平均帧率比较；
+  升档用 Stat 面板显示的最近 5 秒解码帧数加权平均 FPS，与最近约 5 秒收到的视频帧数平均帧率比较；
   解码帧率不低于源帧率减 2 FPS 即算足帧，不因单秒接收或解码计数波动清空连续好样本。
   单次即时解码计数偏低不会清空升档健康样本；连续 3 次低帧仍可降档，停帧检测也继续使用即时计数；
   单次轻微丢包或 RTT 波动则重置连续好样本计数，同时保留稳定观察窗口；

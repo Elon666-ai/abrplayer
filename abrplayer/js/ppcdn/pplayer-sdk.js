@@ -726,7 +726,7 @@ const stallWatchdog = new StallWatchdog({
     }
 });
 
-// Rebuffering (卡顿) accounting for the pull stats. A pause longer than the
+// Rebuffering accounting for the pull stats. A pause longer than the
 // threshold counts as one lag event; the totals ride along on the viewer
 // session (start/heartbeat/stop) so ppcenter can derive a rebuffering rate.
 const lagTracker = new LagTracker();
@@ -903,6 +903,43 @@ let activeEdgeNodeName = '';
 let playbackRace = null;
 let playRequestAbortController = null;
 let lastStats = { videoBytes: 0, audioBytes: 0, timestamp: 0 };
+// framesPerSecond is a browser snapshot and can swing sharply at a stats
+// boundary. Average the decoded-frame counter over real elapsed time instead.
+function createDecodedFpsAverager() {
+    const samples = [];
+    let seconds = 0;
+    let frames = 0;
+    return {
+        reset() {
+            samples.length = 0;
+            seconds = 0;
+            frames = 0;
+        },
+        add(fps, sampleSeconds) {
+            if (!Number.isFinite(fps) || fps < 0 ||
+                !Number.isFinite(sampleSeconds) || sampleSeconds <= 0) {
+                this.reset();
+                return null;
+            }
+            const sample = { seconds: sampleSeconds, frames: fps * sampleSeconds };
+            samples.push(sample);
+            seconds += sample.seconds;
+            frames += sample.frames;
+            while (seconds > 5 && samples.length > 1) {
+                const oldest = samples[0];
+                const removeSeconds = Math.min(seconds - 5, oldest.seconds);
+                const removeFrames = oldest.frames * removeSeconds / oldest.seconds;
+                oldest.seconds -= removeSeconds;
+                oldest.frames -= removeFrames;
+                seconds -= removeSeconds;
+                frames -= removeFrames;
+                if (oldest.seconds <= 1e-9) samples.shift();
+            }
+            return seconds >= 3 ? frames / seconds : null;
+        },
+    };
+}
+const decodedFpsAverager = createDecodedFpsAverager();
 // Client low-FPS reporting: layer selection is server-side, but the browser is
 // the only side that sees decoded frames, so it accumulates "decoded FPS
 // stayed below the threshold" and reports a single rising edge through
@@ -975,7 +1012,7 @@ const LAYER_RENDER_TIMEOUT_MS = 30000;
 // using - drives the status display and tells attachSeiTimestampReader
 // which NAL framing to parse (see sei-timestamp.js).
 let activePlaybackCodec = 'h264';
-// HEVC/H264 multitrack §4.4 "播放失败降级": a HEVC session that fails to
+// HEVC/H264 multitrack §4.4 "playback failure downgrade": a HEVC session that fails to
 // negotiate falls back to H264 exactly once per startStream() call, so a
 // server that's misconfigured for both codecs can't cause an infinite
 // reconnect loop bouncing between them.
@@ -1602,7 +1639,7 @@ function trackClientFpsForReport(fps, sourceFps, isVideoActive) {
         if (lowFpsSamples >= FPS_LOW_CONFIRMATIONS && !fpsLowLatched) {
             fpsLowLatched = true;
             fpsLowReportPending = true;
-            console.log(`[ABR] Decoded FPS ${fps.toFixed(1)} < ${FPS_LOW_THRESHOLD} for ${FPS_LOW_CONFIRMATIONS}s (source ${sourceFps.toFixed(1)}fps); reporting fps_low to server`);
+            console.log(`[ABR] Average decoded FPS ${fps.toFixed(1)} < ${FPS_LOW_THRESHOLD} for ${FPS_LOW_CONFIRMATIONS}s (source ${sourceFps.toFixed(1)}fps); reporting fps_low to server`);
         }
         return;
     }
@@ -1675,7 +1712,7 @@ function maybeApplyInitialHeight(whepUrl) {
     if (initialSwitch) switchMediaTrack(initialSwitch.targetTrackId, ABR_REASON_AUTO_BANDWIDTH);
 }
 
-// [修复] 视频分辨率监控：增加判重逻辑
+// [Fix] Video resolution monitor: deduplicate resize events
 let lastWidth = 0;
 let lastHeight = 0;
 
@@ -1683,7 +1720,7 @@ video.addEventListener('resize', () => {
     const w = video.videoWidth;
     const h = video.videoHeight;
     
-    // 如果尺寸没变，忽略（过滤掉 metadata 加载或浏览器内部重绘触发的 resize）
+    // Ignore if the size did not change (filters resizes caused by metadata load or internal repaint)
     if (w === lastWidth && h === lastHeight) return;
     
     lastWidth = w;
@@ -1981,7 +2018,7 @@ function applyLayerSelection(val) {
         const trackId = parseInt(val);
         if (!isNaN(trackId) && controlClient) {
             console.log(`[UI] Manual select track: ${trackId}`);
-            // 通知引擎手动切换了，更新其内部状态
+            // Tell the engine this was a manual switch so it updates its internal state
             abrEngine.notifyManualSwitch(trackId);
             switchMediaTrack(trackId, 'manual_user');
         }
@@ -2105,7 +2142,7 @@ function negotiateAndConnect(generation, url, codecType) {
     reader = new MediaMTXWebRTCReader({
         url: url,
         videoCodec: codecType,
-        maxBitrate: EDGE_MAX_BITRATE_KBPS, // 初始带宽限制
+        maxBitrate: EDGE_MAX_BITRATE_KBPS, // initial bandwidth limit
         // The direct path reads the OBS abs-timestamp SEI out of the encoded
         // bitstream (attachSeiTimestampReader below), which needs the encoded
         // transform - and it DOES consume it, so enabling it here is safe. See
@@ -2172,7 +2209,7 @@ function negotiateAndConnect(generation, url, codecType) {
                 }
             }
 
-            // One-shot HEVC->H264 fallback (design doc §4.4 "播放失败降级"):
+            // One-shot HEVC->H264 fallback (design doc §4.4 "playback failure downgrade"):
             // only for a codec/SDP negotiation failure, not a plain network
             // error, and only before any media has ever flowed on this
             // session (an established HEVC session losing its connection
@@ -2375,6 +2412,7 @@ function resetSessionState() {
         videoPacketsReceived: 0, audioPacketsReceived: 0,
         timestamp: 0,
     };
+    decodedFpsAverager.reset();
     resetLossTotals();
     catchUpController.reset();
     stallWatchdog.reset();
@@ -3085,7 +3123,7 @@ function initControlClient(whepUrl, sessionId) {
         onTracksInfo: (tracks, activeId) => {
             console.log("[UI] Received Tracks Info:", tracks);
             
-            // [关键修复] 获取当前视频实际宽度，传给 ABR 引擎用于探测真实初始状态
+            // [Key fix] Pass the real video width to the ABR engine to detect the actual initial layer
             const currentVideoWidth = video.videoWidth || 0;
             abrEngine.setTracks(tracks, activeId, currentVideoWidth);
             // Remember the layer this (possibly brand-new) session is actually
@@ -3371,7 +3409,7 @@ function updateLayerSelectUI(tracks, activeId) {
     layerSelect.appendChild(autoOption);
 
     const videos = tracks.filter(t => t.type === 'video');
-    // UI显示：码率从高到低
+    // UI display: highest bitrate first
     videos.sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
 
     videos.forEach(t => {
@@ -3519,11 +3557,12 @@ async function updateStats() {
         const now = Date.now();
         const deltaTime = (now - lastStats.timestamp) / 1000;
         if (deltaTime <= 0) return;
+        const sameVisibilityInterval = lastStats.visibilityRevision === visibilityRevision;
 
         let videoStats = null;
         let audioStats = null;
         let networkStats = null;
-        // [新增] 用于查找 codec 名称
+        // [Added] Used to look up codec names
         const codecs = new Map();
 
         // Candidate pairs: a browser keeps every pair that ever reached
@@ -3534,7 +3573,7 @@ async function updateStats() {
         stats.forEach(report => {
             if (report.type === 'inbound-rtp' && report.kind === 'video') videoStats = report;
             if (report.type === 'inbound-rtp' && report.kind === 'audio') audioStats = report;
-            // [新增] 收集 codec 信息
+            // [Added] Collect codec information
             // Only present once media has flowed on that track; see
             // negotiatedCodecs above for why that isn't enough on its own.
             if (report.type === 'codec') {
@@ -3544,7 +3583,7 @@ async function updateStats() {
 
         networkStats = selectedCandidatePairOf(stats).pair;
 
-        // --- 计算实时指标 ---
+        // --- Compute live metrics ---
         let videoKbps = 0;
         let audioKbps = 0;
         let fps = 0;
@@ -3674,9 +3713,17 @@ async function updateStats() {
             audioOnlyZeroKbpsTicks = 0;
         }
 
-        const sameVisibilityInterval = lastStats.visibilityRevision === visibilityRevision;
         lastStats.visibilityRevision = visibilityRevision;
         lastStats.timestamp = now;
+        // Use the same decoded-frame average in Stats and ABR. The per-tick
+        // decoded count remains separate for fast stall and downgrade checks.
+        let averageDecodedFps = null;
+        if (hasVideoSample && sameVisibilityInterval &&
+            !document.hidden && !videoPaused && !video.paused) {
+            averageDecodedFps = decodedFpsAverager.add(abrFps, deltaTime);
+        } else {
+            decodedFpsAverager.reset();
+        }
 
         // Video is expected to actually be decoding right now only when
         // it's not deliberately paused and the ABR engine isn't parked on
@@ -3714,7 +3761,7 @@ async function updateStats() {
             }
         }
         if (firstFrameDecoded) {
-            trackClientFpsForReport(fps, sourceFps, videoActiveForAbr);
+            trackClientFpsForReport(averageDecodedFps, sourceFps, videoActiveForAbr);
             stallWatchdog.update(videoKbps, fps, videoActiveForAbr);
         }
 
@@ -3779,8 +3826,7 @@ async function updateStats() {
             audioKbps,
             incomingKbps,
             fps: abrFps,
-            statsFps: Number.isFinite(videoStats?.framesPerSecond)
-                ? videoStats.framesPerSecond : null,
+            statsFps: averageDecodedFps,
             sourceFps,
             sampleSeconds: deltaTime,
             lossPct: videoLossPct,
@@ -3813,7 +3859,7 @@ async function updateStats() {
                 }
             }
         }
-        // --- 渲染 UI ---
+        // --- Render UI ---
         let html = '';
 
         // Which path is actually carrying media right now: "p2p" (direct to
@@ -3829,26 +3875,26 @@ async function updateStats() {
             const displayW = video.videoWidth || videoStats.frameWidth || 0;
             const displayH = video.videoHeight || videoStats.frameHeight || 0;
             
-            // [新增] 获取 Video Codec 名称
-            // mimeType 格式通常是 "video/H264"，我们只取后半部分
+            // [Added] Get the video codec name
+            // mimeType is usually "video/H264"; keep only the part after the slash
             const vMime = videoStats.codecId && codecs.get(videoStats.codecId);
             const vCodec = (vMime && vMime.split('/')[1]) || negotiatedCodecs.video || 'N/A';
 
             html += renderStatGroup('Video', {
-                'Codec': vCodec, // [显示]
+                'Codec': vCodec, // [display]
                 'Resolution': `${displayW}x${displayH}`,
                 'Recv Bitrate': `${videoKbps.toFixed(0)} kbps`,
-                'FPS': fps.toFixed(1)
+                'FPS (5s avg)': averageDecodedFps === null ? '--' : averageDecodedFps.toFixed(1)
             });
         }
 
         if (audioStats) {
-            // [新增] 获取 Audio Codec 名称
+            // [Added] Get the audio codec name
             const aMime = audioStats.codecId && codecs.get(audioStats.codecId);
             const aCodec = (aMime && aMime.split('/')[1]) || negotiatedCodecs.audio || 'N/A';
 
             html += renderStatGroup('Audio', {
-                'Codec': aCodec, // [显示]
+                'Codec': aCodec, // [display]
                 'Recv Bitrate': `${audioKbps.toFixed(0)} kbps`,
                 'Jitter': `${(audioStats.jitter * 1000).toFixed(1)} ms`
             });
@@ -3915,7 +3961,7 @@ async function updateStats() {
         // ── LATENCY_REPORT: send e2e metrics to server every second ──
         if (controlClient && controlClient.ws && controlClient.ws.readyState === WebSocket.OPEN) {
             const loss = currentPacketLoss;
-            const fpsVal = videoStats?.framesPerSecond || 0;
+            const fpsVal = averageDecodedFps ?? (videoStats?.framesPerSecond || 0);
             // fps_low is a one-shot rising edge: the client accumulates the
             // low-FPS condition and reports it once, then waits for recovery.
             const fpsLowReport = fpsLowReportPending;
@@ -4653,10 +4699,10 @@ class MMXControlClient {
         this.pingInterval = null;
         this.tracks = [];
         
-        // [新增] 重连相关状态
-        this.isIntentionalClose = false; // 是否是用户手动关闭
+        // [Added] Reconnect state
+        this.isIntentionalClose = false; // whether the user closed it intentionally
         this.reconnectTimer = null;
-        this.reconnectDelay = 3000; // 3秒重连
+        this.reconnectDelay = 3000; // 3-second reconnect delay
 
         // A reconnect attempt that never reaches onopen is a failed handshake.
         // failedConnects counts consecutive such attempts; openedOnce records
@@ -4670,7 +4716,7 @@ class MMXControlClient {
         this.openedOnce = false;
         this.gaveUp = false;
 
-        // 1. 解析 WHEP URL 以提取 host, protocol 和 path
+        // 1. Parse the WHEP URL to extract host, protocol, and path
         let pathName = '';
         let wsHost = '';
         let wsProtocol = 'ws:';
@@ -4697,7 +4743,7 @@ class MMXControlClient {
             console.error('[WS] URL Parse Error:', e);
         }
 
-        // 2. 构建 WebSocket URL（复用 WHEP HTTP 端口）
+        // 2. Build the WebSocket URL (reusing the WHEP HTTP port)
         const cleanHost = wsHost.split(':')[0];
         this.wsUrl = `${wsProtocol}//${cleanHost}:${wsPort}/ws/control?session_id=${sessionId}&path=${encodeURIComponent(pathName)}`;
 
@@ -4707,7 +4753,7 @@ class MMXControlClient {
     }
 
     connect() {
-        // 清除之前的重连定时器
+        // Clear any previous reconnect timer
         if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
 
         console.log(`[WS] Connecting...`);
@@ -4716,7 +4762,7 @@ class MMXControlClient {
 
         this.ws.onopen = () => {
             console.log('[WS] Connected');
-            // 连接成功，重置主动关闭标志
+            // Connected; reset the intentional-close flag
             this.isIntentionalClose = false;
             this.attemptOpened = true;
             this.openedOnce = true;
@@ -4741,7 +4787,7 @@ class MMXControlClient {
             
             if (this.callbacks.onDisconnected) this.callbacks.onDisconnected();
 
-            // [核心修复] 自动重连逻辑（加抖动，避免 Edge 大规模掉线时所有客户端同时重连）
+            // [Core fix] Auto-reconnect with jitter so a mass edge outage does not make every client retry in lockstep
             if (!this.isIntentionalClose) {
                 // A handshake that never opened means the session_id itself is
                 // likely gone. The old session_id gets at most one reconnect:
@@ -4775,7 +4821,7 @@ class MMXControlClient {
         };
 
         this.ws.onerror = (err) => {
-            // WS onerror 之后通常紧接着 onclose，重连逻辑在 onclose 处理
+            // onerror is usually followed by onclose; reconnect logic lives in onclose
             console.error('[WS] Connection Error', err);
         };
     }
@@ -4955,7 +5001,7 @@ class MMXControlClient {
     }
 
     close() {
-        // [新增] 标记为主动关闭，防止触发重连
+        // [Added] Mark as intentional close so it does not trigger a reconnect
         this.isIntentionalClose = true;
         
         if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
@@ -5669,7 +5715,7 @@ class ABREngine {
         const videos = tracks.filter(t => t.type === 'video');
         tracks.forEach(t => { this.trackRegistry[t.id] = t; });
 
-        // 视频流按码率升序排列 (Low -> High)
+        // Video layers sorted by bitrate ascending (Low -> High)
         this.videoTrackIds = [...videos]
             .sort((a, b) => (a.bitrate || 0) - (b.bitrate || 0))
             .map(t => t.id);
@@ -5699,9 +5745,9 @@ class ABREngine {
         } else if (this.videoTrackIds.length > 0) {
 
             let matchedId = null;
-            // 尝试通过当前 video 标签的真实宽度来匹配 Track
+            // Try to match a track using the real width of the current video element
             if (currentVideoWidth > 0) {
-                // 考虑到横竖屏，宽高可能互换，这里匹配 width 或 height
+                // Width/height may be swapped in portrait; match either
                 const match = videos.find(t => t.width === currentVideoWidth || t.height === currentVideoWidth);
                 if (match) matchedId = match.id;
             }
@@ -5715,7 +5761,7 @@ class ABREngine {
                 this.currentTrackId = matchedId;
                 console.log(`[ABR] Initial track detected by real resolution: ID ${this.currentTrackId}`);
             } else if (this.currentTrackId === null) {
-                // 兜底方案：取排序后数组的最后一个元素 (High)
+                // Fallback: take the last element after sorting (High)
                 this.currentTrackId = this.videoTrackIds[this.videoTrackIds.length - 1];
                 console.log(`[ABR] Initial track not provided, assuming Highest: ID ${this.currentTrackId}`);
             }
@@ -6551,7 +6597,7 @@ exports["selectPlaybackCodec"] = selectPlaybackCodec;
 __modules["/time-sync.mjs"] = function (module, exports, __require) {
 
 // Application-layer NTP-style clock offset calibration against ppcenter's
-// /ws/play endpoint (PLY-014 / CTR-020; see docs/tech/P2P?�延测�??��?.md).
+// /ws/play endpoint (PLY-014 / CTR-020; see docs/tech/P2P-latency-measurement.md).
 //
 // Why this exists: p2p delay is computed as `now - <timestamp ppobs embedded
 // when it sent the frame>`. That subtraction is only meaningful if both
@@ -8316,7 +8362,7 @@ __modules["/obs-timestamp.mjs"] = function (module, exports, __require) {
 // Scope note: this only ever fires for the edge path today (SEI read via
 // WebCodecs Insertable Streams - see sei-timestamp.js - covers the direct
 // P2P PeerConnection case for Chromium browsers instead); the P2P path for
-// other browsers relies on RTCP RTT (see docs/tech/P2P时延测量方案.md §4).
+// other browsers relies on RTCP RTT (see docs/tech/P2P-latency-measurement.md §4).
 
 function isValidObsTimestampMessage(msg) {
     return !!msg
@@ -8549,7 +8595,7 @@ exports["StallWatchdog"] = StallWatchdog;
 };
 
 __modules["/lag-tracker.mjs"] = function (module, exports, __require) {
-// Pull-side rebuffering (卡顿) tracker. A stall that lasts longer than the
+// Pull-side rebuffering tracker. A stall that lasts longer than the
 // threshold counts as one lag event, and its full duration is added to the
 // running lag total. main.js reports the totals on the viewer session
 // (start/heartbeat/stop), ppcenter stores them on play_sessions, and the
