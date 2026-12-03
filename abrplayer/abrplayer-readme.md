@@ -25,7 +25,11 @@ http://127.0.0.1:8080/
 ```
 
 普通播放页进入后自动静音播放，点击音量按钮可开启声音；从 Manual Play 或 API Document 切回 Auto Play 也会立即播放当前选择。
-内嵌单路播放器需带 `autoplay=1` 才会进入后自动静音播放，`embedded=1&autoplay=1&preview=grid&muted=1` 用于 multipusher 的内嵌预览场景。
+进入普通页面或单路游戏 iframe 时会先请求当前现场、视角的无声直播预览图，即使首次访问也可显示。预览约每秒更新 5 帧，视频起播后自动收起。iOS Safari 低电量模式下可继续观看预览，也可点击画面重试播放。预览帧超过 1.5 秒未更新时会清空。
+
+内嵌单路播放器带 `autoplay=1` 时同时尝试自动静音播放视频。纯音频档、手动流地址和 multipusher 的 `preview=grid` 使用各自的播放界面。预览图片不会触发视频的 `onSuccess`。
+
+预览接口为 `GET /api/play/live-preview.jpg?site=demo1&view=fwh`。前端按约 5 FPS 请求 JPEG；所有现场和视角均在首次预览请求时按需启动 FFmpeg 截图任务。同一现场和视角的观看者共用最新画面，空闲 60 秒后停止。截图优先使用 standard 档，断开后尝试 economic。部署时需同时更新后端和播放器；Docker 镜像已包含 FFmpeg，独立运行后端时需将 `ffmpeg` 加入 PATH。
 
 ## URL 参数
 
@@ -36,7 +40,7 @@ http://127.0.0.1:8080/
 | `quality` | 支持 `auto`、`1080P`、`720P`、`360P`、`audio`，内部归一化为 `auto`、`high`、`standard`、`economic`、`bottom`。 |
 | `bottom` / `economic` / `standard` / `standardHevc` / `high` | 可覆盖对应档位的精确流名，multipusher 预览链接会使用这些参数。 |
 | `embedded` | `1` 时进入内嵌模式：隐藏播放器边框/控制栏，画面按 cover 铺满 iframe（保持比例、不留左右黑边，超出部分裁切）；`preview=grid` 的宫格也按 cover 铺满。 |
-| `autoplay` | 内嵌单路播放器设为 `1` 时进入后自动静音播放；普通页面进入后默认自动静音播放。 |
+| `autoplay` | 内嵌单路播放器设为 `1` 时进入后自动静音播放；普通页面进入后默认自动静音播放。浏览器禁止自动播放时可点击画面重试。 |
 | `preview` | `grid` 时显示预览网格。 |
 | `muted` | `1` 时静音播放；页面自动播放时也会静音起播。 |
 | `controls` | 仅 `embedded=1` 生效。播放控制按钮白名单：默认 `all`；`none` 隐藏整条控制栏；也可用逗号列出要保留的按钮，如 `play,time`。 |
@@ -98,6 +102,7 @@ frame.contentWindow.postMessage({ action: 'setQuality', quality: 'economic' }, '
 | `abrplayer:ready` | 播放器初始化完成，父页面可以开始发送控制消息。 |
 | `abrplayer:state` | 每次应用 site/view/quality/cdn 变化后回传当前状态（`site`、`view`、`quality`、`cdn`、`muted`、`mode`），并带本次命令的 `requestId`。 |
 | `onSuccess` | 播放成功（真正开始播放）时回传一次，带 `requestId`、`trigger`、`stream`、`streamSource`、`quality`、`resolution`、`codec`、`loadTimeMs`。`source` 始终是 `abrplayer`，实际起播的源流名在 `streamSource`。弱网下首次起播可能先超时（父页面已收到 `onError`），随后播放器重连成功；这种“迟到”的 `onSuccess` 仍会回传，并带 `recovered: true`，父页面应据此撤掉错误态。 |
+| `onAutoplayBlocked` | 浏览器要求用户点击播放时回传，带 `requestId`、`trigger`、`stream`、`reason: 'autoplay-blocked'`。用户点击画面后仍以同一 `requestId` 回传 `onSuccess`。 |
 | `onError` | 播放失败时回传一次，带 `requestId`、`trigger`、`phase`、`reason`、`message`；控制消息本身执行失败时为 `phase: 'command'`。 |
 | `onMute` | 静音状态变化时回传，带 `muted`；以 `muted=1` 起播时，控制通道就绪后会补发一次初始静音状态。 |
 
@@ -106,7 +111,7 @@ frame.contentWindow.postMessage({ action: 'setQuality', quality: 'economic' }, '
 - 每次起播（首次加载、控制消息、ABR 自动切流）都会产生一个新的 `requestId`。
 - 控制消息触发的起播，其 `onSuccess` / `onError` 的 `requestId` 与对应 `abrplayer:state` 相同，调用方可据此判断某次请求的结果。
 - 20 秒内没有首帧会以 `reason: 'timeout'` 触发 `onError`；无地址、播放器初始化失败、致命播放错误等会立即触发。
-- 同一页面内（非 iframe）也可以直接用 `window.AbrPlayerEvents.onSuccess` / `onError` / `onMute` 注册回调。
+- 同一页面内（非 iframe）也可以直接用 `window.AbrPlayerEvents.onSuccess` / `onAutoplayBlocked` / `onError` / `onMute` 注册回调。
 
 父页面监听示例：
 
@@ -143,8 +148,8 @@ window.addEventListener('message', function (event) {
   "msg": "OK",
   "data": {
     "env": "test",
-    "domain": "https://videostat.example.com",
-    "baseUrl": "https://videostat.example.com"
+    "domain": "https://lotto-videostat.gelotto-test.com",
+    "baseUrl": "https://lotto-videostat.gelotto-test.com"
   }
 }
 ```
@@ -153,10 +158,10 @@ window.addEventListener('message', function (event) {
 
 | env | StatAPI base URL |
 | --- | --- |
-| `test` | `https://videostat.example.com` |
-| `uat` | `https://videostat-uat.example.com` |
-| `stag` | `https://videostat-stag.example.com` |
-| `prod` | `https://videostat.example.com` |
+| `test` | `https://lotto-videostat.gelotto-test.com` |
+| `uat` | `https://lotto-videostat.gelotto-uat.com` |
+| `stag` | `https://lotto-videostat.numericgame.io` |
+| `prod` | `https://lotto-videostat.numericgame.ph` |
 
 如果接口不可用或返回空域名，播放器会跳过埋点上报。当前 backend 不提供本地 `/api/stat/*` 兜底接口。
 
@@ -259,7 +264,7 @@ GET /api/play/txUrl?stream=demo1-fwh_standard_hevc
 
 ```javascript
 const CONFIG = {
-  SCRIPT_VERSION: 'v1.5.12',
+  SCRIPT_VERSION: 'v1.5.13',
   ABR_SWITCH_COOLDOWN_MS: 50000,
   MONITOR_INTERVAL_MS: 2000,
   UPGRADE_PROBE_INTERVAL_MS: 12000,

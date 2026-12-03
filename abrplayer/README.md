@@ -87,6 +87,7 @@
 <!-- 3. ABR 核心 -->
 <script src="./js/v3/abrplayer.js"></script>
 <!-- 4. 业务逻辑 -->
+<script src="./js/v3/live-preview.js"></script>
 <script src="./js/v3/main.js"></script>
 ```
 

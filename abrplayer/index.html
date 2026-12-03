@@ -7,7 +7,7 @@
     <title>WebRTC Player(tencent)</title>
     <link rel="icon" href="./favicon.ico">
     <link type="text/css" rel="stylesheet" href="./css/materialize.min.css">
-    <link type="text/css" rel="stylesheet" href="./css/main.css?v=1.0.17">
+    <link type="text/css" rel="stylesheet" href="./css/main.css?v=1.0.20">
   </head>
   <body>
     <link href="https://fonts.googleapis.com/icon?family=Material+Icons" rel="stylesheet">
@@ -144,7 +144,7 @@
             </div>
           </div> -->
           
-          <div class="col s12">
+          <div class="col s12 live-stage">
             <div class="video" id="local-video">
               <video id="tx-player" playsinline webkit-playsinline></video>
               <div class="stat-info">
@@ -155,6 +155,10 @@
               </div>
             </div>
             <div id="ppcdn-player" hidden></div>
+            <div id="live-preview" hidden></div>
+            <div id="autoplay-blocked" class="autoplay-blocked" hidden>
+              <button type="button" class="autoplay-resume-button" aria-label="播放视频"></button>
+            </div>
           </div>
         </div>
       </div>
@@ -255,7 +259,7 @@
                   streams configured in the backend; <code>audio-only</code> plays the 720P audio track with a snapshot.</td></tr>
               <tr><td><code>embedded</code></td><td><code>1</code>, <code>true</code></td><td>Hide the player chrome and fill the frame (for iframes). The video is
                 scaled to cover the container, so there are no side bars and the overflowing edges are cropped.</td></tr>
-              <tr><td><code>autoplay</code></td><td><code>1</code>, <code>true</code></td><td>Start muted playback automatically in embedded mode. Standalone pages start automatically.</td></tr>
+              <tr><td><code>autoplay</code></td><td><code>1</code>, <code>true</code></td><td>Try muted video playback in an iframe. Single-view game embeds show a live image preview on entry, including when Safari blocks video in Low Power Mode.</td></tr>
               <tr><td><code>muted</code></td><td><code>1</code>, <code>true</code></td><td>Start muted. Automatic playback also starts muted; use the volume button to enable sound.</td></tr>
               <tr><td><code>preview</code></td><td><code>grid</code></td><td>Show the multi-stream preview grid; requires embedded mode.</td></tr>
               <tr><td><code>controls</code></td><td><code>all</code>, <code>none</code>, or a list</td><td>Iframe only. Comma list of control buttons to
@@ -321,6 +325,8 @@ frame.contentWindow.postMessage({
     console.log(msg.site, msg.view, msg.quality, msg.cdn); // requestId matches the command
   } else if (msg.type === 'onSuccess') {
     console.log('playing', msg.stream, msg.resolution, msg.requestId);
+  } else if (msg.type === 'onAutoplayBlocked') {
+    console.log('tap required to play', msg.requestId);
   } else if (msg.type === 'onError') {
     console.warn('play failed', msg.reason, msg.message, msg.requestId);
   } else if (msg.type === 'onMute') {
@@ -332,6 +338,7 @@ frame.contentWindow.postMessage({
             <thead><tr><th>Event</th><th>Fields</th><th>Description</th></tr></thead>
             <tbody>
               <tr><td><code>onSuccess</code></td><td><code>requestId</code>, <code>trigger</code>, <code>stream</code>, <code>streamSource</code>, <code>quality</code>, <code>resolution</code>, <code>codec</code>, <code>loadTimeMs</code>, <code>site</code>, <code>view</code>, <code>cdn</code></td><td>Playback started; emitted once per attempt. <code>source</code> is always <code>abrplayer</code>; the actual source stream name is in <code>streamSource</code>.</td></tr>
+              <tr><td><code>onAutoplayBlocked</code></td><td><code>requestId</code>, <code>trigger</code>, <code>stream</code>, <code>reason</code></td><td>The browser requires a tap to play, such as Safari in Low Power Mode. Tapping the picture retries playback; <code>onSuccess</code> follows when playback starts.</td></tr>
               <tr><td><code>onError</code></td><td><code>requestId</code>, <code>trigger</code>, <code>phase</code>, <code>reason</code>, <code>message</code>, optional <code>code</code> / <code>stream</code></td><td>Playback could not start (no URL, init/play failure, fatal player error) or a control command failed (<code>phase: 'command'</code>). Fires at most once per attempt, including a 20s no-first-frame timeout.</td></tr>
               <tr><td><code>onMute</code></td><td><code>muted</code></td><td>Mute state changed (command or player button). When the player starts with <code>muted=1</code>, the initial muted state is also emitted once the control channel is ready.</td></tr>
             </tbody>
@@ -362,9 +369,10 @@ frame.contentWindow.postMessage({
     <script src="./js/view.js"></script>
     
     <script src="./js/v3/utils.js?v=1.0.16"></script>
-    <script src="./js/v3/abrplayer.js?v=1.5.12"></script>
+    <script src="./js/v3/abrplayer.js?v=1.5.13"></script>
     <script src="./js/ppcdn/ppcdn.js?v=1.0.44"></script>
-    <script src="./js/v3/main.js?v=1.0.36"></script>
+    <script src="./js/v3/live-preview.js?v=4"></script>
+    <script src="./js/v3/main.js?v=1.0.38"></script>
 
     <!-- <script src="./js/main-v1.0.3.js"></script> -->
   </body>

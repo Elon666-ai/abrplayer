@@ -85,7 +85,7 @@ function normalizeSiteName(siteName) {
   const value = (siteName || '').trim();
   if (SITE_OPTIONS.some(site => site.value === value)) return value;
   if (value === 'demo1') return 'studio_demo1';
-  if (value === 'demo2' || value === 'studio_demo2' || value === 'demo2') return 'studio_demo2';
+  if (value === 'demo2' || value === 'studio_gwp2w' || value === 'gwp2w') return 'studio_demo2';
   if (SITE_BY_STREAM[value]) return SITE_BY_STREAM[value];
   // Handle stream variant names like "demo2-fwv_standard", "demo2-fwv_standard_hevc"
   for (const [stream, site] of Object.entries(SITE_BY_STREAM)) {
@@ -350,8 +350,8 @@ function postEmbedEvent(type, extra) {
 }
 
 // Same-page callbacks (non-iframe usage):
-//   window.AbrPlayerEvents = { onSuccess: fn, onError: fn, onMute: fn }
-window.AbrPlayerEvents = window.AbrPlayerEvents || { onSuccess: null, onError: null, onMute: null };
+//   window.AbrPlayerEvents = { onSuccess: fn, onError: fn, onAutoplayBlocked: fn, onMute: fn }
+window.AbrPlayerEvents = window.AbrPlayerEvents || { onSuccess: null, onError: null, onAutoplayBlocked: null, onMute: null };
 
 function invokeLocalListener(name, payload) {
   const api = window.AbrPlayerEvents;
@@ -374,8 +374,10 @@ function emitEmbedEvent(type, extra) {
    Every playback attempt gets a request id. When the stream actually starts
    the player emits 'onSuccess'; when it cannot start (missing URL, player
    init/play failure, fatal error, or no first frame before the timeout) it
-   emits 'onError'. Both events carry the same requestId so the parent can
-   match them to the command it sent. Mute changes emit 'onMute'. */
+   emits 'onError'. If the browser requires a tap, it emits
+   'onAutoplayBlocked' and waits for the tap before 'onSuccess'. These events
+   carry the same requestId so the parent can match them to the command it
+   sent. Mute changes emit 'onMute'. */
 
 const PLAY_RESULT_TIMEOUT_MS = 20000;
 const PPCDN_RESULT_TIMEOUT_MS = 30000;
@@ -443,6 +445,7 @@ function playResultPayload(extra) {
 }
 
 function notifyPlaySuccess(info) {
+  if (info && (info.audioOnly || /^[1-9]\d*x[1-9]\d*$/.test(info.resolution))) livePreview.stop();
   // A start that already timed out can still paint later (weak link, slow
   // handshake, ABR retry). The parent has seen onError and is showing its
   // failure state, so the late success must still be delivered: without it the
@@ -472,6 +475,17 @@ function notifyPlayFailure(info) {
   const payload = playResultPayload(Object.assign({ phase: 'playback' }, info || {}));
   console.warn(`[Embed] onError request=${payload.requestId} trigger=${payload.trigger}`, payload.reason || '', payload.message || '');
   emitEmbedEvent('onError', payload);
+}
+
+function notifyAutoplayBlocked(info) {
+  updateLivePreview(pageSiteName, pageViewName, selectedQualityLevel());
+  if (playResultSettled) return;
+  // The player is attached but Safari requires a gesture. Leave this request
+  // pending so its onSuccess is delivered when the viewer taps the picture.
+  clearPlayResultTimer();
+  const payload = playResultPayload(Object.assign({ phase: 'playback', reason: 'autoplay-blocked' }, info || {}));
+  console.warn(`[Embed] onAutoplayBlocked request=${payload.requestId} trigger=${payload.trigger}`);
+  emitEmbedEvent('onAutoplayBlocked', payload);
 }
 
 function notifyMuteChange(muted) {
@@ -610,6 +624,7 @@ async function applyEmbedCommand(command) {
   if (cdnChanged) syncCdnSelectValue();
 
   if (siteChanged || viewChanged) {
+    livePreview.stop();
     await populateStreamSelect(targetSite, targetView);
   } else if (cdnChanged) {
     populateQualitySelect();
@@ -1043,6 +1058,7 @@ async function startLevelStream(level) {
 }
 
 async function startSelectedQuality() {
+  updateLivePreview(pageSiteName, pageViewName, selectedQualityLevel());
   if (pageCdnLine === 'ppcdn') {
     await startPpcdnQuality();
     return;
@@ -1061,6 +1077,7 @@ async function startSelectedQuality() {
 }
 
 async function selectSite(siteName) {
+  livePreview.stop();
   const previousSiteName = pageSiteName;
   pageSiteName = normalizeSiteName(siteName);
   pageViewName = defaultViewForSite(pageSiteName);
@@ -1083,6 +1100,7 @@ async function selectSite(siteName) {
 }
 
 async function selectView(viewName) {
+  livePreview.stop();
   const previousViewName = pageViewName;
   pageViewName = normalizeViewName(viewName);
   setCookie('phil_view_choice', pageViewName, 1);
@@ -1171,6 +1189,7 @@ async function startSiteAbr(siteName) {
 }
 
 function setPageMode(mode) {
+  livePreview.stop();
   playRequestSeq++;
   pageMode = mode === 'manual' ? 'manual' : 'auto';
   const isManual = pageMode === 'manual';
@@ -1216,6 +1235,7 @@ function setPageMode(mode) {
 }
 
 function setApiDocPage() {
+  livePreview.stop();
   playRequestSeq++;
   pageMode = 'apidoc';
   const navAuto = document.getElementById('navAutoPlay');
@@ -1896,6 +1916,7 @@ document.addEventListener('change', function (event) {
   }
   ppcdnAudioOnly = ppcdnAudioTrackId !== null && value === String(ppcdnAudioTrackId);
   if (ppcdnAudioOnly) {
+    livePreview.stop();
     // The SDK's applyLayerSelection() pauses video and resumes audio on the
     // Edge control channel.
     console.log('[ppcdn] audio-only selected; video paused, audio continues');
@@ -1970,6 +1991,7 @@ $('#startPlay').on('click', async function() {
 });
 
 $('#stopPlay').on('click', function() {
+  livePreview.stop();
   playRequestSeq++;
   if (typeof cancelPlayAttempt === 'function') cancelPlayAttempt();
   if (typeof unfreezeLastFrame === 'function') unfreezeLastFrame();
@@ -2244,8 +2266,15 @@ $('#enterFullScreen').on('click', function() {
   } catch(e){}
 });
 
+function updateLivePreview(site, view, quality) {
+  if (pageMode !== 'auto' || (pageEmbeddedMode && pagePreviewMode === 'grid') || quality === 'bottom') {
+    livePreview.stop();
+    return;
+  }
+  livePreview.start(normalizeSiteName(site), normalizeViewName(view));
+}
+
 document.addEventListener('DOMContentLoaded', async function() {
-    await initStatApiConfig();
     // Battery / page-suspension handling (low power mode, screen lock, tab
     // freeze). Idempotent, and deliberately before playback starts.
     if (typeof initPowerMonitor === 'function') initPowerMonitor();
@@ -2259,6 +2288,8 @@ document.addEventListener('DOMContentLoaded', async function() {
     const site = querySite || getCookie('phil_site_choice') || currentSiteName;
     const view = params.get('view') || viewNameFromStream(params.get('high') || querySite) || defaultViewForSite(site);
     const quality = params.get('quality');
+    updateLivePreview(site, view, normalizeQualityChoice(quality || getCookie('phil_quality_choice')));
+    await initStatApiConfig();
     if (quality) setCookie('phil_quality_choice', normalizeQualityChoice(quality), 1);
     await populateStreamSelect(site, view);
     const queryStreamNames = streamNamesFromParams(params, pageStreamNames);

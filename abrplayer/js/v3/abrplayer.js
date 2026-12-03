@@ -1,6 +1,6 @@
 const CONFIG = {
   DEBUG: true,
-  SCRIPT_VERSION: 'v1.5.12',
+  SCRIPT_VERSION: 'v1.5.13',
   ABR_SWITCH_COOLDOWN_MS: 50000,
   MONITOR_INTERVAL_MS: 2000,
   UPGRADE_PROBE_INTERVAL_MS: 12000,
@@ -679,6 +679,51 @@ function isExpectedPlayRejection(err) {
         || message.includes('interrupted by a call to pause');
 }
 
+function hideAutoplayBlockedPrompt() {
+    const prompt = document.getElementById('autoplay-blocked');
+    if (!prompt) return;
+    prompt.hidden = true;
+    const button = prompt.querySelector('button');
+    if (button) button.onclick = null;
+}
+
+function showAutoplayBlockedPrompt(player) {
+    if (tcplayer !== player || player.__abrAutoplayBlocked) return;
+    if (ABRState.currentStreamHasPlayed) return;
+    player.__abrAutoplayBlocked = true;
+    clearSwitchWatchdog();
+    ABRState.isSwitching = false;
+    console.warn('[Player] Safari/browser requires a tap to start playback.');
+    const prompt = document.getElementById('autoplay-blocked');
+    if (prompt) {
+        const button = prompt.querySelector('button');
+        if (button) {
+            button.onclick = function () {
+                // Keep play() in the tap handler. An awaited URL request would
+                // lose Safari's user gesture before the media element starts.
+                if (tcplayer !== player) return;
+                try {
+                    const result = player.play && player.play();
+                    if (typeof armPlayResultTimer === 'function') armPlayResultTimer();
+                    if (result && typeof result.catch === 'function') {
+                        result.catch(err => {
+                            if (tcplayer === player) {
+                                console.warn(`[Player] tap to play rejected: ${err && err.message || err}`);
+                            }
+                        });
+                    }
+                } catch (err) {
+                    console.warn(`[Player] tap to play failed: ${err && err.message || err}`);
+                }
+            };
+        }
+        prompt.hidden = false;
+    }
+    if (typeof notifyAutoplayBlocked === 'function') {
+        notifyAutoplayBlocked({ stream: ABRState.currentStream || '' });
+    }
+}
+
 function handlePlayRejection(player, err, context) {
     if (tcplayer !== player || isExpectedPlayRejection(err)) return;
     const name = String(err && err.name || '').toLowerCase();
@@ -694,8 +739,12 @@ function handlePlayRejection(player, err, context) {
                 retry.catch(retryError => handlePlayRejection(player, retryError, 'muted play retry'));
             }
         } catch (retryError) {
-            console.warn(`[PlayerAudio] muted play retry failed: ${retryError && retryError.message || retryError}`);
+            handlePlayRejection(player, retryError, 'muted play retry');
         }
+        return;
+    }
+    if (blocked) {
+        showAutoplayBlockedPrompt(player);
         return;
     }
     console.warn(`[PlayerAudio] ${context} rejected: ${message}`);
@@ -1033,6 +1082,7 @@ function checkPlaybackAfterResume(seq, hiddenFor) {
     if (!isPageVisible()) return;
     const player = tcplayer;
     if (!player) return;
+    if (player.__abrAutoplayBlocked) return;
     if (ABRState.isSwitching) return;
     if (typeof player.paused === 'function' && player.paused()) {
         if (ABRState.userPaused) {
@@ -1714,6 +1764,7 @@ const WEBRTC_EVENT_NAMES = {
 };
 
 function destroyPlayer() {
+  hideAutoplayBlockedPrompt();
   if (monitorTimer) { clearInterval(monitorTimer); monitorTimer = null; }
   if (playTimer) { clearInterval(playTimer); playTimer = null; }
   clearSwitchWatchdog();
@@ -1949,6 +2000,8 @@ function attachPlayer(options) {
               console.log('[Power] Playback paused by the viewer.');
           }
         } else if (evt === 'playing') {
+          player.__abrAutoplayBlocked = false;
+          hideAutoplayBlockedPrompt();
           ABRState.userPaused = false;
           if (!ABRState.currentStreamHasPlayed) player.__abrBufferingSince = 0;
           clearSwitchWatchdog();
@@ -2112,6 +2165,7 @@ function startMonitorLoop() {
             handlePageResume('timer gap', tickAt - lastTickAt);
         }
         if (!tcplayer || !autoSelectActive || !ABRState.currentStream) return;
+        if (tcplayer.__abrAutoplayBlocked) return;
 
         if (ABRState.isSwitching) return;
 
