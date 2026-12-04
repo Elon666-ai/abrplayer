@@ -43,7 +43,7 @@ http://127.0.0.1:8080/
 | `autoplay` | 内嵌单路播放器设为 `1` 时进入后自动静音播放；普通页面进入后默认自动静音播放。浏览器禁止自动播放时可点击画面重试。 |
 | `preview` | `grid` 时显示预览网格。 |
 | `muted` | `1` 时静音播放；页面自动播放时也会静音起播。 |
-| `controls` | 仅 `embedded=1` 生效。播放控制按钮白名单：默认 `all`；`none` 隐藏整条控制栏；也可用逗号列出要保留的按钮，如 `play,time`。 |
+| `controls` | 仅 `embedded=1` 生效。播放控制按钮白名单：默认 `none`，隐藏整条控制栏；`all` 显示整条控制栏；也可用逗号列出要保留的按钮，如 `play,time`。 |
 | `hideControls` | 仅 `embedded=1` 生效。播放控制按钮黑名单，逗号分隔，如 `fullscreen,mute`。 |
 
 控制按钮 token：`play`（别名 `pause`）、`mute`（别名 `volume`）、`progress`、`time`、`fullscreen`、`rate`、`live`、`captions`、`audio`、`chapters`、`descriptions`、`pip`、`quality`。`hideControls` 也接受 `none` / `all` 表示隐藏整条控制栏。

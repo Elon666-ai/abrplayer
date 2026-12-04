@@ -258,7 +258,9 @@ function applyEmbeddedControlVisibility(params) {
   const showRaw = parseEmbeddedControlList(params.get('controls'));
   const hideRaw = parseEmbeddedControlList(params.get('hideControls') || params.get('hidecontrols') || params.get('hide'));
   const hidden = new Set();
-  let hideBar = false;
+  // Embedded playback starts with a clean picture. Explicit control options
+  // can still reveal selected buttons when an integration needs them.
+  let hideBar = !showRaw.length && !hideRaw.length;
 
   const isOff = function (token) {
     return token === 'none' || token === '0' || token === 'off' || token === 'false';
@@ -589,10 +591,6 @@ async function applyEmbedCommand(command) {
   if (command.muted !== undefined) {
     const muted = isTruthyParam(command.muted);
     if (typeof setPlayerMuted === 'function') setPlayerMuted(muted, { persist: true });
-    if (pageCdnLine === 'ppcdn' && window.PpcdnPlayer && typeof window.PpcdnPlayer.setMuted === 'function') {
-      window.PpcdnPlayer.setMuted(muted);
-    }
-    if (typeof updateMuteButton === 'function') updateMuteButton();
   }
 
   const siteChanged = command.site !== undefined && normalizeSiteName(command.site) !== pageSiteName;
@@ -2250,14 +2248,10 @@ $('#showStat').on('click', function() {
   });
 });
 $('#mutePlay').on('click', function() {
-  if (pageCdnLine === 'ppcdn') {
-    playerMuted = !playerMuted;
-    window.PpcdnPlayer.setMuted(playerMuted);
-    updateMuteButton();
-    if (typeof notifyMuteChange === 'function') notifyMuteChange(playerMuted);
-    return;
-  }
   if (typeof togglePlayerMuted === 'function') togglePlayerMuted();
+});
+$('#playerVolume').on('input', function() {
+  if (typeof setPlayerVolumePercent === 'function') setPlayerVolumePercent(this.value);
 });
 $('.close-icon').on('click', function() { $('.stat-info').hide(); });
 $('#enterFullScreen').on('click', function() {
@@ -2312,6 +2306,7 @@ document.addEventListener('DOMContentLoaded', async function() {
       if (savedManualPath) manualPathInput.value = savedManualPath;
     }
     if (typeof updateMuteButton === 'function') updateMuteButton();
+    if (typeof updateVolumeControl === 'function') updateVolumeControl();
     setNextPlayTrigger('load');
     if (pageEmbeddedMode && pagePreviewMode === 'grid') {
       await startPreviewGrid();

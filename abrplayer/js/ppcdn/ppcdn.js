@@ -30,7 +30,8 @@ window.PpcdnPlayer = (function () {
         // The SDK mounts its own <video> and its `muted` attribute is only
         // defaultMuted, so the real element property has to be re-applied
         // after every mount/play instead of being inherited from the page.
-        muted: null
+        muted: null,
+        volume: 1
     };
     let creatingPromise = null;
 
@@ -40,6 +41,11 @@ window.PpcdnPlayer = (function () {
             if (state.muted) player.mute();
             else player.unmute();
         } catch (e) {}
+    }
+
+    function applyVolumePreference() {
+        const video = document.querySelector('#ppcdn-player .pplayer-sdk-root video');
+        if (video) video.volume = state.volume;
     }
 
     async function ensureModule() {
@@ -71,11 +77,13 @@ window.PpcdnPlayer = (function () {
                         // A layer switch can remount/replace the SDK's <video>;
                         // keep it on the page's mute preference.
                         applyMutePreference(state.player);
+                        applyVolumePreference();
                         if (typeof window.onPpcdnTracksInfo === 'function') {
                             try { window.onPpcdnTracksInfo(tracks, activeId); } catch (e) {}
                         }
                     }
                 });
+                applyVolumePreference();
                 return state.player;
             })();
         }
@@ -142,9 +150,11 @@ window.PpcdnPlayer = (function () {
             state.muted = !!options.muted;
         }
         applyMutePreference(player);
+        applyVolumePreference();
         state.active = true;
         const result = await player.play(options);
         applyMutePreference(player);
+        applyVolumePreference();
         return result;
     }
 
@@ -180,6 +190,13 @@ window.PpcdnPlayer = (function () {
         return muted ? state.player.mute() : state.player.unmute();
     }
 
+    function setVolume(volume) {
+        const next = Number(volume);
+        if (!Number.isFinite(next)) return;
+        state.volume = Math.min(1, Math.max(0, next));
+        applyVolumePreference();
+    }
+
     async function fullscreen() {
         if (!state.player) return;
         return state.player.fullscreen();
@@ -213,6 +230,7 @@ window.PpcdnPlayer = (function () {
         destroy: destroy,
         switchQuality: switchQuality,
         setMuted: setMuted,
+        setVolume: setVolume,
         fullscreen: fullscreen,
         snapshot: snapshot,
         record: record,

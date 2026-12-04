@@ -1,6 +1,6 @@
 const CONFIG = {
   DEBUG: true,
-  SCRIPT_VERSION: 'v1.5.13',
+  SCRIPT_VERSION: 'v1.5.14',
   ABR_SWITCH_COOLDOWN_MS: 50000,
   MONITOR_INTERVAL_MS: 2000,
   UPGRADE_PROBE_INTERVAL_MS: 12000,
@@ -194,6 +194,11 @@ let playTimer = null;
 let startPlayTime = 0;
 let startPlayTimeLast = -1;
 let playerMuted = getCookie('phil_player_muted') === '1';
+let playerVolumePercent = Number(getCookie('phil_player_volume') ?? 100);
+if (!Number.isFinite(playerVolumePercent) || playerVolumePercent < 0 || playerVolumePercent > 100) playerVolumePercent = 100;
+playerVolumePercent = Math.round(playerVolumePercent);
+let lastNonZeroVolumePercent = playerVolumePercent || 100;
+if (playerVolumePercent === 0) playerMuted = true;
 let lastAudioDebugLogTime = 0;
 let audioOnlyReconnectTimer = null;
 let audioOnlyReconnectAttempts = 0;
@@ -1355,16 +1360,26 @@ async function probeAvailableBandwidth() {
 }
 
 function getPlayerVolume() {
-    return playerMuted ? 0 : 1;
+    return playerVolumePercent / 100;
+}
+
+function updateVolumeControl() {
+    const slider = document.getElementById('playerVolume');
+    const value = document.getElementById('playerVolumeValue');
+    if (slider) slider.value = String(playerVolumePercent);
+    if (value) value.textContent = `${playerVolumePercent}%`;
 }
 
 function updateMuteButton() {
     const icon = document.querySelector('#mutePlay i');
     if (!icon) return;
-    icon.textContent = playerMuted ? 'volume_off' : 'volume_up';
+    icon.textContent = playerMuted || playerVolumePercent === 0 ? 'volume_off' : 'volume_up';
 }
 
 function applyPlayerAudioSettings() {
+    if (window.PpcdnPlayer && typeof window.PpcdnPlayer.setVolume === 'function') {
+        window.PpcdnPlayer.setVolume(getPlayerVolume());
+    }
     if (tcplayer) {
         try {
             if (typeof tcplayer.muted === 'function') {
@@ -1388,25 +1403,52 @@ function applyPlayerAudioSettings() {
         } catch (e) {}
     }
     updateMuteButton();
+    updateVolumeControl();
 }
 
 function togglePlayerMuted() {
+    if (playerMuted && playerVolumePercent === 0) {
+        playerVolumePercent = lastNonZeroVolumePercent;
+        setCookie('phil_player_volume', String(playerVolumePercent), 30);
+    }
     playerMuted = !playerMuted;
     setCookie('phil_player_muted', playerMuted ? '1' : '0', 30);
     applyPlayerAudioSettings();
-    console.log(`[PlayerAudio] user ${playerMuted ? 'muted' : 'unmuted'} player, volume=${getPlayerVolume()}`);
+    if (window.PpcdnPlayer && typeof window.PpcdnPlayer.setMuted === 'function') window.PpcdnPlayer.setMuted(playerMuted);
+    console.log(`[PlayerAudio] user ${playerMuted ? 'muted' : 'unmuted'} player, volume=${playerMuted ? 0 : getPlayerVolume()}`);
     if (typeof notifyMuteChange === 'function') notifyMuteChange(playerMuted);
 }
 
 function setPlayerMuted(muted, options = {}) {
     const changed = playerMuted !== !!muted;
     playerMuted = !!muted;
+    if (!playerMuted && playerVolumePercent === 0) {
+        playerVolumePercent = lastNonZeroVolumePercent;
+        setCookie('phil_player_volume', String(playerVolumePercent), 30);
+    }
     if (options.persist) {
         setCookie('phil_player_muted', playerMuted ? '1' : '0', 30);
     }
     applyPlayerAudioSettings();
-    console.log(`[PlayerAudio] ${playerMuted ? 'muted' : 'unmuted'} player by option, volume=${getPlayerVolume()}`);
+    if (window.PpcdnPlayer && typeof window.PpcdnPlayer.setMuted === 'function') window.PpcdnPlayer.setMuted(playerMuted);
+    console.log(`[PlayerAudio] ${playerMuted ? 'muted' : 'unmuted'} player by option, volume=${playerMuted ? 0 : getPlayerVolume()}`);
     if (changed && typeof notifyMuteChange === 'function') notifyMuteChange(playerMuted);
+}
+
+function setPlayerVolumePercent(percent) {
+    const next = Math.min(100, Math.max(0, Math.round(Number(percent))));
+    if (!Number.isFinite(next)) return;
+    const wasMuted = playerMuted;
+    playerVolumePercent = next;
+    if (next > 0) lastNonZeroVolumePercent = next;
+    playerMuted = next === 0;
+    setCookie('phil_player_volume', String(next), 30);
+    if (wasMuted !== playerMuted) setCookie('phil_player_muted', playerMuted ? '1' : '0', 30);
+    applyPlayerAudioSettings();
+    if (wasMuted !== playerMuted) {
+        if (window.PpcdnPlayer && typeof window.PpcdnPlayer.setMuted === 'function') window.PpcdnPlayer.setMuted(playerMuted);
+        if (typeof notifyMuteChange === 'function') notifyMuteChange(playerMuted);
+    }
 }
 
 function compactAudioStats(audio) {

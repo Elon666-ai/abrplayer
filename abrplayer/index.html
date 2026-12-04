@@ -7,7 +7,7 @@
     <title>WebRTC Player(tencent)</title>
     <link rel="icon" href="./favicon.ico">
     <link type="text/css" rel="stylesheet" href="./css/materialize.min.css">
-    <link type="text/css" rel="stylesheet" href="./css/main.css?v=1.0.20">
+    <link type="text/css" rel="stylesheet" href="./css/main.css?v=1.0.22">
   </head>
   <body>
     <link href="https://fonts.googleapis.com/icon?family=Material+Icons" rel="stylesheet">
@@ -123,6 +123,10 @@
             <a id="mutePlay" class="waves-effect waves-light btn-small light-blue lighten-1 tooltipped" data-tooltip="Mute / unmute">
               <i class="material-icons">volume_up</i>
             </a>
+            <label class="player-volume" for="playerVolume" aria-label="Volume">
+              <input id="playerVolume" type="range" min="0" max="100" step="1" value="100" aria-label="Volume">
+              <output id="playerVolumeValue" for="playerVolume">100%</output>
+            </label>
             <!-- <a id="unmutePlay" class="waves-effect waves-light btn-small light-blue lighten-1">unmute</a> -->
             <!-- <a id="showControls" class="waves-effect waves-light btn-small light-blue lighten-1">闁哄嫬澧介妵姘跺箳瑜屽▎?/a> -->
             <!-- <a id="hideControls" class="waves-effect waves-light btn-small light-blue lighten-1">闂傚懏鍔樺Λ宀勫箳瑜屽▎?/a> -->
@@ -137,13 +141,6 @@
             </a>
             <a id="showStat" class="waves-effect waves-light btn-small orange lighten-1">stat</a>
           </div>
-          <!-- <div class="col s12 m8 l8 range">
-            <label for="volume">闂傚﹥濞婇崳鐑樺緞瑜嶉惃?nbsp;<span id="volumeValue">50</span></label>
-            <div class="range-field">
-              <input type="range" id="volume" min="0" max="100" step="1" value="50" />
-            </div>
-          </div> -->
-          
           <div class="col s12 live-stage">
             <div class="video" id="local-video">
               <video id="tx-player" playsinline webkit-playsinline></video>
@@ -263,7 +260,7 @@
               <tr><td><code>muted</code></td><td><code>1</code>, <code>true</code></td><td>Start muted. Automatic playback also starts muted; use the volume button to enable sound.</td></tr>
               <tr><td><code>preview</code></td><td><code>grid</code></td><td>Show the multi-stream preview grid; requires embedded mode.</td></tr>
               <tr><td><code>controls</code></td><td><code>all</code>, <code>none</code>, or a list</td><td>Iframe only. Comma list of control buttons to
-                <strong>keep</strong> (for example <code>play,time</code>); <code>none</code> hides the whole control bar. Default <code>all</code>.</td></tr>
+                <strong>keep</strong> (for example <code>play,time</code>); <code>none</code> hides the whole control bar. Default <code>none</code>.</td></tr>
               <tr><td><code>hideControls</code></td><td>comma list</td><td>Iframe only. Comma list of control buttons to <strong>hide</strong>
                 (for example <code>fullscreen,mute</code>).</td></tr>
             </tbody>
@@ -369,10 +366,10 @@ frame.contentWindow.postMessage({
     <script src="./js/view.js"></script>
     
     <script src="./js/v3/utils.js?v=1.0.16"></script>
-    <script src="./js/v3/abrplayer.js?v=1.5.13"></script>
-    <script src="./js/ppcdn/ppcdn.js?v=1.0.45"></script>
+    <script src="./js/v3/abrplayer.js?v=1.5.14"></script>
+    <script src="./js/ppcdn/ppcdn.js?v=1.0.46"></script>
     <script src="./js/v3/live-preview.js?v=4"></script>
-    <script src="./js/v3/main.js?v=1.0.39"></script>
+    <script src="./js/v3/main.js?v=1.0.41"></script>
 
     <!-- <script src="./js/main-v1.0.3.js"></script> -->
   </body>
