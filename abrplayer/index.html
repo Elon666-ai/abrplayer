@@ -7,7 +7,7 @@
     <title>WebRTC Player(tencent)</title>
     <link rel="icon" href="./favicon.ico">
     <link type="text/css" rel="stylesheet" href="./css/materialize.min.css">
-    <link type="text/css" rel="stylesheet" href="./css/main.css?v=1.0.22">
+  <link type="text/css" rel="stylesheet" href="./css/main.css?v=1.0.27">
   </head>
   <body>
     <link href="https://fonts.googleapis.com/icon?family=Material+Icons" rel="stylesheet">
@@ -43,10 +43,20 @@
             <!-- selectors -->
             <div class="input-field selector-field selector-field-cdn">
               <select id="cdn-line-select">
-                <option value="tencent" selected>tencent</option>
+                <option value="auto" selected>Auto</option>
+                <option value="tencent">tencent</option>
                 <option value="ppcdn">ppcdn</option>
               </select>
               <label>CDN</label>
+            </div>
+
+            <div class="input-field selector-field selector-field-protocol">
+              <select id="protocol-select">
+                <option value="webrtc" selected>WebRTC</option>
+                <option value="http-flv">HTTP-FLV</option>
+                <option value="hls">HLS</option>
+              </select>
+              <label for="protocol-select">Protocol</label>
             </div>
 
             <div class="input-field selector-field selector-field-site">
@@ -85,6 +95,15 @@
                 <option value="ppcdn">ppcdn</option>
               </select>
               <label>CDN</label>
+            </div>
+
+            <div class="input-field selector-field selector-field-protocol">
+              <select id="manual-protocol-select">
+                <option value="webrtc" selected>WebRTC</option>
+                <option value="http-flv">HTTP-FLV</option>
+                <option value="hls">HLS</option>
+              </select>
+              <label for="manual-protocol-select">Protocol</label>
             </div>
 
             <div class="input-field selector-field manual-path-field">
@@ -130,9 +149,6 @@
             <!-- <a id="unmutePlay" class="waves-effect waves-light btn-small light-blue lighten-1">unmute</a> -->
             <!-- <a id="showControls" class="waves-effect waves-light btn-small light-blue lighten-1">闁哄嫬澧介妵姘跺箳瑜屽▎?/a> -->
             <!-- <a id="hideControls" class="waves-effect waves-light btn-small light-blue lighten-1">闂傚懏鍔樺Λ宀勫箳瑜屽▎?/a> -->
-            <a id="enterFullScreen" class="waves-effect waves-light btn-small light-blue lighten-1">
-              <i class="material-icons">fullscreen</i>
-            </a>
             <a id="snapshotPlay" class="waves-effect waves-light btn-small blue lighten-1 tooltipped" data-tooltip="Screenshot & download">
               <i class="material-icons">photo_camera</i>
             </a>
@@ -140,6 +156,9 @@
               <i class="material-icons">fiber_manual_record</i>
             </a>
             <a id="showStat" class="waves-effect waves-light btn-small orange lighten-1">stat</a>
+            <a id="enterFullScreen" class="waves-effect waves-light btn-small light-blue lighten-1">
+              <i class="material-icons">fullscreen</i>
+            </a>
           </div>
           <div class="col s12 live-stage">
             <div class="video" id="local-video">
@@ -365,11 +384,13 @@ frame.contentWindow.postMessage({
     <script src="./js/copy.min.js"></script>
     <script src="./js/view.js"></script>
     
-    <script src="./js/v3/utils.js?v=1.0.16"></script>
-    <script src="./js/v3/abrplayer.js?v=1.5.14"></script>
-    <script src="./js/ppcdn/ppcdn.js?v=1.0.46"></script>
-    <script src="./js/v3/live-preview.js?v=4"></script>
-    <script src="./js/v3/main.js?v=1.0.41"></script>
+    <script src="./js/v3/utils.js?v=1.0.43"></script>
+    <script src="./js/v3/webrtc-presentation.js?v=1.0.2"></script>
+    <script src="./js/v3/abrplayer.js?v=1.5.30"></script>
+    <script src="./js/ppcdn/ppcdn.js?v=1.0.78"></script>
+    <script src="./js/v3/http-stream.js?v=1.0.2"></script>
+    <script src="./js/v3/live-preview.js?v=5"></script>
+    <script src="./js/v3/main.js?v=1.0.65"></script>
 
     <!-- <script src="./js/main-v1.0.3.js"></script> -->
   </body>

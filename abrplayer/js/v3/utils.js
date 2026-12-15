@@ -18,13 +18,18 @@ const SNAPSHOT_STORE_INTERVAL_MS = 120000;
 const FALLBACK_SNAPSHOT_STORAGE_KEY = 'abrplayer:fallbackSnapshot';
 const FALLBACK_SNAPSHOT_MAX_SIDE = 960;
 
-const STATAPI_CONFIG_URL = '/api/settings/app-env';
+const STATAPI_BASE_URLS = new Map([
+    ['test', 'https://stat-test.example.com'],
+    ['uat', 'https://stat-uat.example.com'],
+    ['stag', 'https://stat-stag.example.com'],
+    ['prod', 'https://stat.example.com']
+]);
 const STATAPI_CONFIG = {
-    env: 'test',
+    env: 'prod',
     baseUrl: '',
     ready: false
 };
-let statapiConfigPromise = null;
+const reportedPlaybackStatPaths = new Set();
 let snapshotStoreTimer = null;
 let snapshotRetryTimer = null;
 let snapshotStoreGen = 0;
@@ -77,32 +82,21 @@ function shouldSkipStatApiPost(action) {
     return true;
 }
 
-async function initStatApiConfig(force) {
-    if (STATAPI_CONFIG.ready && !force) return STATAPI_CONFIG;
-    if (statapiConfigPromise && !force) return statapiConfigPromise;
-
-    statapiConfigPromise = (async function() {
-        try {
-            const response = await fetch(STATAPI_CONFIG_URL, { method: 'GET', cache: 'no-store' });
-            if (!response.ok) throw new Error(`HTTP ${response.status}`);
-            const result = await response.json();
-            const data = result && result.data ? result.data : {};
-            const domain = String(data.baseUrl || data.domain || '').trim().replace(/\/+$/, '');
-            if (!domain) throw new Error('empty statapi domain');
-            STATAPI_CONFIG.env = String(data.env || STATAPI_CONFIG.env || 'test').toLowerCase();
-            STATAPI_CONFIG.baseUrl = domain;
-            STATAPI_CONFIG.ready = true;
-            console.log(`[StatAPI] env=${STATAPI_CONFIG.env}, baseUrl=${STATAPI_CONFIG.baseUrl}`);
-        } catch (err) {
-            STATAPI_CONFIG.ready = true;
-            console.warn(`[StatAPI] using same-origin API fallback: ${err && err.message ? err.message : err}`);
-        } finally {
-            statapiConfigPromise = null;
-        }
-        return STATAPI_CONFIG;
-    })();
-
-    return statapiConfigPromise;
+function initStatApiConfig() {
+    if (STATAPI_CONFIG.ready) return STATAPI_CONFIG;
+    const params = new URLSearchParams(window.location.search);
+    const urlEnv = (params.get('env') || '').trim().toLowerCase();
+    const env = urlEnv === 'staging' ? 'stag' : (urlEnv || 'prod');
+    STATAPI_CONFIG.env = env;
+    STATAPI_CONFIG.baseUrl = STATAPI_BASE_URLS.get(env) || '';
+    STATAPI_CONFIG.ready = true;
+    if (STATAPI_CONFIG.baseUrl) {
+        const source = urlEnv ? 'player URL' : 'default';
+        console.log(`[StatAPI] env=${env}, baseUrl=${STATAPI_CONFIG.baseUrl} (${source})`);
+    } else {
+        console.warn('[StatAPI] unsupported env in player URL.');
+    }
+    return STATAPI_CONFIG;
 }
 
 /* ------------------------
@@ -137,10 +131,12 @@ function setCookie(name, value, days) {
 
 function getStreamNameFromUrl(url) {
     if (!url) return null;
+    const httpStream = url.match(/^https?:\/\/[^/]+\/(.+?)\.(?:flv|m3u8)(?:[?#]|$)/i);
+    if (httpStream) return httpStream[1];
     const match = url.match(/\/(live\/[^?]+)/);
     if (match) return match[1];
     // ppcdn WHEP URL: /{appId}/{streamName}/{codec}/whep/{session}
-    const whep = url.match(/\/([^/?#]+)\/([^/?#]+)\/(?:h264|hevc)\/whep(?:\/|$)/);
+    const whep = url.match(/\/([^/?#]+)\/([^/?#]+)\/(?:h264|hevc)\/whep(?:[/?#]|$)/);
     if (whep) return 'live/' + whep[2];
     return null;
 }
@@ -296,6 +292,158 @@ function supportsHEVC() {
     return _hevcSupportCached;
 }
 
+const TENCENT_DEFAULT_PLAYOUT_BUFFER_MS = 200;
+
+function getTencentPlayoutBufferMs() {
+    const raw = new URLSearchParams(window.location?.search).get('bufferMs');
+    const bufferMs = raw?.trim() ? Number(raw) : NaN;
+    return Number.isFinite(bufferMs) ? Math.min(1000, Math.max(50, bufferMs)) : TENCENT_DEFAULT_PLAYOUT_BUFFER_MS;
+}
+
+function getTencentPlaybackPeer(player) {
+    return player?.tech_?.webrtcProvider?.webrtcPlayer?.webrtcConnection?.peerConnection;
+}
+
+const tencentIcePlayers = new Map();
+const tencentIcePeers = new WeakMap();
+let tencentIceFilterInstalled = false;
+
+function tencentCandidateProtocol(candidate) {
+    return /^(?:a=)?candidate:\S+\s+\d+\s+(\S+)/i.exec(candidate ?? '')?.[1].toLowerCase();
+}
+
+function tencentIceTransportForPeer(peer) {
+    if (tencentIcePeers.has(peer)) return tencentIcePeers.get(peer);
+    for (const [player, transport] of tencentIcePlayers) {
+        if (getTencentPlaybackPeer(player) !== peer) continue;
+        tencentIcePeers.set(peer, transport);
+        return transport;
+    }
+}
+
+function configureTencentIceTransport(player, quality) {
+    const proto = window.RTCPeerConnection?.prototype;
+    if (!proto?.setRemoteDescription || !proto.addIceCandidate) return;
+    // 1440p/1080p/720p use TCP; 360p and audio-only stay on UDP.
+    const transport = quality === 'original' || quality === 'high' || quality === 'standard' ? 'tcp' : 'udp';
+    tencentIcePlayers.set(player, transport);
+    if (tencentIceFilterInstalled) return;
+    tencentIceFilterInstalled = true;
+
+    // TCPlayer owns and can replace the peer. Intercept only peers belonging
+    // to registered Tencent players, including replacements on reconnect.
+    const setRemoteDescription = proto.setRemoteDescription;
+    const addIceCandidate = proto.addIceCandidate;
+    proto.setRemoteDescription = function (answer, ...args) {
+        const selected = tencentIceTransportForPeer(this);
+        if (selected && answer?.type === 'answer' && typeof answer.sdp === 'string') {
+            const lines = answer.sdp.split(/\r?\n/);
+            const filtered = lines.filter(line => {
+                const protocol = tencentCandidateProtocol(line);
+                return !protocol || protocol === selected;
+            });
+            if (lines.some(line => tencentCandidateProtocol(line)) && !filtered.some(line => tencentCandidateProtocol(line))) {
+                console.warn(`[Tencent-ICE] No ${selected.toUpperCase()} candidates in the answer`);
+            }
+            const sdp = filtered.join(answer.sdp.includes('\r\n') ? '\r\n' : '\n');
+            return setRemoteDescription.call(this, { type: answer.type, sdp }, ...args);
+        }
+        return setRemoteDescription.call(this, answer, ...args);
+    };
+    proto.addIceCandidate = function (candidate, ...args) {
+        const selected = tencentIceTransportForPeer(this);
+        const protocol = tencentCandidateProtocol(candidate?.candidate);
+        if (selected && protocol && protocol !== selected) return Promise.resolve();
+        return addIceCandidate.call(this, candidate, ...args);
+    };
+}
+
+function clearTencentIceTransport(player) {
+    tencentIcePlayers.delete(player);
+}
+
+function configureTencentPlayoutBuffer(player, targetMs = getTencentPlayoutBufferMs()) {
+    const configuredReceivers = new WeakSet();
+    const apply = () => {
+        // TXLivePlayer creates and replaces its peer connection internally.
+        const pc = getTencentPlaybackPeer(player);
+        if (typeof pc?.getReceivers !== 'function') return;
+        for (const receiver of pc.getReceivers()) {
+            if (configuredReceivers.has(receiver)) continue;
+            try {
+                if ('jitterBufferTarget' in receiver) {
+                    receiver.jitterBufferTarget = targetMs;
+                    configuredReceivers.add(receiver);
+                    continue;
+                }
+            } catch { /* Try the legacy property if the browser rejects the target. */ }
+            try {
+                if ('playoutDelayHint' in receiver) {
+                    receiver.playoutDelayHint = targetMs / 1000;
+                }
+                configuredReceivers.add(receiver);
+            } catch { /* Retry when playback or stats next signal an active receiver. */ }
+        }
+    };
+
+    player.on('loadedmetadata', apply);
+    player.on('playing', apply);
+    player.on('webrtcstats', apply);
+    apply();
+}
+
+function createPlaybackFpsSampler() {
+    const samples = [];
+    return (frames, now = performance.now()) => {
+        if (!Number.isFinite(frames)) {
+            samples.length = 0;
+            return null;
+        }
+        const last = samples.at(-1);
+        if (last && (frames < last.frames || now - last.now > 5000)) samples.length = 0;
+        if (!samples.length || now - last.now >= 500) samples.push({ frames, now });
+        while (samples.length > 1 && samples[1].now <= now - 5000) samples.shift();
+        const first = samples[0];
+        const current = samples.at(-1);
+        const elapsed = Math.min(5000, current.now - first.now);
+        if (elapsed < 3000) return null;
+        const next = samples[1];
+        const fraction = (current.now - elapsed - first.now) / (next.now - first.now);
+        const startFrames = first.frames + (next.frames - first.frames) * fraction;
+        return (current.frames - startFrames) * 1000 / elapsed;
+    };
+}
+
+const PLAYBACK_LOW_FPS_THRESHOLD = 24;
+
+function createLowFpsStallTracker() {
+    let active = false;
+    let overlappingBuffer = null;
+    return {
+        observe(fps, bufferingSince) {
+            if (!Number.isFinite(fps)) return false;
+            const low = fps < PLAYBACK_LOW_FPS_THRESHOLD;
+            const started = low && !active;
+            if (bufferingSince !== null && (low || active)) overlappingBuffer = bufferingSince;
+            active = low;
+            return started;
+        },
+        countedBuffering(bufferingSince) {
+            return active || (bufferingSince !== null && bufferingSince === overlappingBuffer);
+        },
+        reset() {
+            active = false;
+            overlappingBuffer = null;
+        },
+    };
+}
+
+function logLowFpsStall(fps, stallCount) {
+    const rounded = fps.toFixed(2);
+    const displayFps = Number(rounded) < PLAYBACK_LOW_FPS_THRESHOLD ? rounded : fps;
+    console.log(`[Lag] Low FPS stall: avgFPS=${displayFps} threshold=${PLAYBACK_LOW_FPS_THRESHOLD} stallCount=${stallCount}`);
+}
+
 /* ------------------------
    Network Helpers
    ------------------------ */
@@ -348,6 +496,16 @@ async function getWebrtcUrlForPath(path) {
     }
 }
 
+async function getTencentHttpStreamUrl(selection, protocol) {
+    const response = await fetch(`${CONFIG_API.API_GET_WEBRTC_URL}?${new URLSearchParams(selection)}`, {
+        cache: 'no-store'
+    });
+    if (!response.ok) return null;
+    const result = await response.json();
+    const field = protocol === 'hls' ? 'hls' : 'httpFlv';
+    return result.code === 0 ? result.data?.[field] || null : null;
+}
+
 // Same-origin player API: returns every configured quality level's WebRTC URL
 // in one call. Does not require an external API key.
 async function getPlayWebrtcUrls(site, view) {
@@ -379,85 +537,6 @@ async function getWebrtcUrlForLevel(level) {
     if (!map || !level) return null;
     if (level === 'bottom') level = 'standard';
     return map[level] || null;
-}
-
-/**
- * 通用测速请求执行器
- * @param {string} url - 测速地址
- * @returns {number} kbps (失败返回 0)
- */
-async function probeBandwidth(url) {
-    // Measure the second half of the download, not the whole request: the
-    // total includes DNS/TCP/TLS/TTFB (RTT) and TCP slow start, which used to
-    // make a ~6 Mbps link read like 3 Mbps and a ~1.2 Mbps link read like
-    // 0.78 Mbps. The ABR thresholds compare against this number, so the bias
-    // both blocked upgrades and triggered needless downgrades.
-    const TARGET_BYTES = 122880; // 120KB
-    const MID_BYTES = TARGET_BYTES / 2;
-    let received = 0;
-    let firstByteAt = 0;
-    let midAt = 0;
-    let midBytes = 0;
-    let endAt = 0;
-
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 5000);
-    const startedAt = performance.now();
-    try {
-        const response = await fetch(url, {
-            method: 'GET',
-            signal: controller.signal,
-            cache: 'no-store'
-        });
-
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        if (!response.body) throw new Error('No body');
-
-        const reader = response.body.getReader();
-        while(true) {
-            const {done, value} = await reader.read();
-            const now = performance.now();
-            if (done) {
-                endAt = now;
-                break;
-            }
-            if (!firstByteAt) firstByteAt = now;
-            received += value.length;
-            if (!midAt && received >= MID_BYTES) {
-                midAt = now;
-                midBytes = received;
-            }
-            if (received >= TARGET_BYTES) {
-                endAt = now;
-                controller.abort();
-                break;
-            }
-        }
-    } catch(e) {
-        if (received < 1024) {
-            if (e.name !== 'AbortError') {
-                console.warn(`[BW] probe failed: ${e.message}.`);
-            }
-            clearTimeout(timeoutId);
-            return null;
-        }
-        endAt = performance.now();
-    }
-
-    clearTimeout(timeoutId);
-    if (!endAt) endAt = performance.now();
-    const fromTime = midAt || firstByteAt || startedAt;
-    const fromBytes = midAt ? midBytes : 0;
-    const span = endAt - fromTime;
-    const bytes = received - fromBytes;
-    if (span > 0 && bytes > 0) return (bytes*8/span).toFixed(1);
-
-    // Body smaller than the midpoint, or everything arrived in one chunk.
-    let fallbackFrom = firstByteAt || startedAt;
-    if (endAt - fallbackFrom <= 0) fallbackFrom = startedAt;
-    const fallbackSpan = endAt - fallbackFrom;
-    if (fallbackSpan <= 0 || received <= 0) return null;
-    return (received*8/fallbackSpan).toFixed(1);
 }
 
 /* ------------------------
@@ -1041,76 +1120,87 @@ function clearCanvas() {
 /* ------------------------
    API helpers
    ------------------------ */
-let tickRound = 70000;
-async function ApiPostStartPlay(webrtcSource, isSucceed, reason, loadTime, intervalFromLastPlay, canHevc) {
-    try {
-        await initStatApiConfig();
-        if (shouldSkipStatApiPost('play/start')) return;
-        tickRound++;
-        const profile = currentCanvasProfile;
-        const response = await fetch(statApiURL(CONFIG_API.API_START_PLAY_URL), {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer 123@VideoStat' },
-            body: JSON.stringify({
-                "gameTypeId": "pick2win10001",
-                "gameUserId": "TEST1000",
-                "gameRound": `Round2025120${tickRound}`,
-                "streamName": getStreamNameFromUrl(webrtcSource),
-                "cdnName": getDomainFromUrlRegex(webrtcSource),
-                "protocol": "webrtc",
-                "quality": profile.quality,
-                "canHevc": canHevc,
-                "userAgent": navigator.userAgent,
-                "isSucceed": isSucceed,
-                "reason": reason,
-                "intervalFromLastPlay": intervalFromLastPlay,
-                "waitMiliTime": loadTime,
-                "retryCount": 0
-            })
-        });
-        if (!response.ok) throw new Error(`HTTP error: ${response.status}`);
-        await response.json();
-    } catch (err) { console.error('ApiPostStartPlay error', err && err.message); }
+const playbackStatContext = {
+    gameTypeId: '',
+    gameUserId: '',
+    gameUserName: '',
+    gameRound: ''
+};
+
+function initPlaybackStatContext(params) {
+    playbackStatContext.gameTypeId = (params.get('gameId') || '').trim();
+    playbackStatContext.gameUserId = (params.get('gameUserId') || '').trim();
+    playbackStatContext.gameUserName = params.get('gameUserName') || '';
 }
 
-async function ApiPostEndPlay(webrtcSource, playDuration) {
-    try {
-        await initStatApiConfig();
-        if (shouldSkipStatApiPost('play/end')) return;
-        const response = await fetch(statApiURL(CONFIG_API.API_STOP_PLAY_URL), {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer 123@VideoStat' },
-            body: JSON.stringify({
-                "gameTypeId": "pick2win10001",
-                "gameUserId": "TEST1000",
-                "gameRound": `Round2025120${tickRound}`,
-                "streamName": getStreamNameFromUrl(webrtcSource),
-                "cdnName": getDomainFromUrlRegex(webrtcSource),
-                "playDuration": playDuration
-            })
-        });
-        if (!response.ok) throw new Error(`HTTP error: ${response.status}`);
-        await response.json();
-    } catch (err) { console.error('ApiPostEndPlay error', err && err.message); }
+function setPlaybackStatRound(gameRound) {
+    playbackStatContext.gameRound = gameRound;
 }
 
-async function ApiPostPlayLag(webrtcSource, lagDuration) {
+async function postPlaybackStat(path, payload) {
+    const { gameTypeId, gameUserId, gameUserName, gameRound } = playbackStatContext;
+
     try {
         await initStatApiConfig();
-        if (shouldSkipStatApiPost('lag')) return;
-        const response = await fetch(statApiURL(CONFIG_API.API_PLAY_LAG_URL), {
+        if (shouldSkipStatApiPost(path)) return;
+        const response = await fetch(statApiURL(path), {
             method: 'POST',
+            keepalive: path === CONFIG_API.API_STOP_PLAY_URL,
             headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer 123@VideoStat' },
             body: JSON.stringify({
-                "gameTypeId": "pick2win10001",
-                "gameUserId": "TEST1000",
-                "gameRound": `Round2025120${tickRound}`,
-                "streamName": getStreamNameFromUrl(webrtcSource),
-                "cdnName": getDomainFromUrlRegex(webrtcSource),
-                "lagDuration": lagDuration
+                ...(gameTypeId ? { gameTypeId } : {}),
+                gameUserId: gameUserId || '000000',
+                gameUserName,
+                gameRound,
+                ...payload,
+                reporter: 'abrplayer.js'
             })
         });
         if (!response.ok) throw new Error(`HTTP error: ${response.status}`);
-        await response.json();
-    } catch (err) { console.error('ApiPostPlayLag error', err && err.message); }
+        if (!reportedPlaybackStatPaths.has(path)) {
+            reportedPlaybackStatPaths.add(path);
+            console.log(`[StatAPI] POST ${path} -> HTTP ${response.status}`);
+        }
+    } catch (err) {
+        console.error(`[StatAPI] ${path} failed:`, err && err.message);
+    }
+}
+
+function ApiPostStartPlay(webrtcSource, isSucceed, reason, loadTime, intervalFromLastPlay, canHevc,
+    quality = currentCanvasProfile.quality, protocol = 'webrtc') {
+    return postPlaybackStat(CONFIG_API.API_START_PLAY_URL, {
+        streamName: getStreamNameFromUrl(webrtcSource),
+        cdnName: getDomainFromUrlRegex(webrtcSource),
+        protocol,
+        quality,
+        canHevc,
+        userAgent: navigator.userAgent,
+        isSucceed,
+        reason,
+        intervalFromLastPlay,
+        waitMiliTime: loadTime,
+        retryCount: 0
+    });
+}
+
+function ApiPostEndPlay(webrtcSource, playDuration) {
+    return postPlaybackStat(CONFIG_API.API_STOP_PLAY_URL, {
+        streamName: getStreamNameFromUrl(webrtcSource),
+        cdnName: getDomainFromUrlRegex(webrtcSource),
+        playDuration
+    });
+}
+
+const PLAYBACK_LAG_REPORT_MS = 2000;
+
+function ApiPostPlayLag(webrtcSource, lagDuration) {
+    if (!Number.isFinite(lagDuration) || lagDuration < PLAYBACK_LAG_REPORT_MS) return;
+    const streamName = getStreamNameFromUrl(webrtcSource);
+    const cdnName = getDomainFromUrlRegex(webrtcSource);
+    console.log(`[Lag] Playback stalled ${lagDuration} ms (stream=${streamName || '-'}, cdn=${cdnName || '-'})`);
+    return postPlaybackStat(CONFIG_API.API_PLAY_LAG_URL, {
+        streamName,
+        cdnName,
+        lagDuration
+    });
 }

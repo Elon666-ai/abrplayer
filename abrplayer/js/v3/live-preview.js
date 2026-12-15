@@ -2,9 +2,11 @@
 // WebRTC. Decode each JPEG offscreen before replacing the previous picture.
 const livePreview = (() => {
   const panel = document.getElementById('live-preview');
+  const startupDelayMs = 2000;
   const frameIntervalMs = 200;
   let source = '';
   let lastSequence = '';
+  let startupTimer = null;
   let nextFrame, expiry, pending;
 
   function clearImage() {
@@ -21,8 +23,13 @@ const livePreview = (() => {
     clearImage();
   }
 
+  function clearStartupTimer() {
+    clearTimeout(startupTimer);
+    startupTimer = null;
+  }
+
   async function refresh() {
-    if (!source || document.hidden || pending) return;
+    if (!source || startupTimer !== null || document.hidden || pending) return;
     const started = performance.now();
     const request = new AbortController();
     pending = request;
@@ -72,16 +79,30 @@ const livePreview = (() => {
   stage?.addEventListener('resize', revealVideo, true);
 
   return {
-    start(site, view) {
+    start(site, view, { immediate = false } = {}) {
       if (!panel) return;
       const url = '/api/play/live-preview.jpg?' + new URLSearchParams({ site, view });
-      if (source === url) return;
-      pause();
-      source = url;
-      lastSequence = '';
-      refresh();
+      if (source !== url) {
+        pause();
+        clearStartupTimer();
+        source = url;
+        lastSequence = '';
+      } else if (!immediate || startupTimer === null) {
+        return;
+      }
+
+      if (immediate) {
+        clearStartupTimer();
+        refresh();
+        return;
+      }
+      startupTimer = setTimeout(() => {
+        startupTimer = null;
+        refresh();
+      }, startupDelayMs);
     },
     stop() {
+      clearStartupTimer();
       source = '';
       lastSequence = '';
       pause();

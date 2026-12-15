@@ -362,6 +362,7 @@ nav ul, nav ul li, nav ul li a {
 
 .selector-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: flex-end;
   gap: 10px;
   margin: 10px 0 0;
@@ -378,6 +379,11 @@ nav ul, nav ul li, nav ul li a {
 
 .selector-field-cdn {
   flex: 0 0 120px;
+}
+
+.selector-field-protocol {
+  flex: 0 0 240px;
+  max-width: 100%;
 }
 
 .selector-field-view {
@@ -410,6 +416,10 @@ nav ul, nav ul li, nav ul li a {
 .player-actions .btn-small {
   min-width: 44px;
   margin: 0 0 .35rem;
+}
+
+.player-actions #enterFullScreen {
+  margin-inline-start: auto;
 }
 
 .player-volume {
@@ -577,12 +587,11 @@ video {
 }
 
 .stat-info {
-  width: min(24rem, calc(100% - 16px));
+  width: min(320px, calc(100% - 20px));
   max-height: calc(100% - 16px);
   position: absolute;
-  top: 50%;
-  right: 8px;
-  transform: translateY(-50%);
+  top: 10px;
+  right: 10px;
   z-index: 120;
   display: none;
   overflow: auto;
@@ -591,13 +600,13 @@ video {
 ul.stat {
   width: 100%;
   list-style: none;
-  font-size: .75rem;
-  line-height: .8rem;
-  background-color: rgba(0, 0, 0, 0.6);
+  font: 13px monospace;
+  background-color: rgba(0, 0, 0, 0.85);
+  border: 1px solid #444;
+  border-radius: 6px;
   color: #fff;
-  display: table;
   margin: 0;
-  padding: 0.25rem 0 0.25rem 1rem;
+  padding: 10px;
 }
 
 .close-icon {
@@ -615,23 +624,26 @@ ul.stat {
   cursor: pointer;
 }
 
-.stat li {
-  display: table-row;
+.stat-info .stat-group + .stat-group {
+  margin-top: 8px;
 }
 
-.stat li .title {
-  margin-left: -0.5rem;
+.stat-info .stat-title {
+  color: #00bcd4;
+  border-bottom: 1px dotted #444;
+  margin-bottom: 4px;
   font-weight: 600;
-  padding-top: 0.2rem;
 }
 
-.stat li .label {
-  display: table-cell;
-  width: 11rem;
+.stat-info .stat-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
 }
 
-.stat li .text {
-  display: table-cell;
+.stat-info .stat-val {
+  overflow-wrap: anywhere;
+  text-align: right;
 }
 
 .tabs .tab, .btn-small {
@@ -915,6 +927,21 @@ body.preview-grid-mode .player-card {
   z-index: 2 !important;
 }
 
+.webrtc-presentation {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  background: #000;
+  pointer-events: none;
+}
+
+body.embedded-player .webrtc-presentation {
+  object-fit: cover;
+}
+
 .video-js .vjs-control-bar,
 .video-js .vjs-big-play-button,
 .tcp-skin .tcp-statistic,
@@ -1033,6 +1060,7 @@ td.num {
   }
 
   .selector-field-site,
+  .selector-field-protocol,
   .manual-path-field {
     grid-column: 1 / -1;
   }
@@ -1071,36 +1099,12 @@ td.num {
   }
 
   .stat-info {
-    width: calc(100% - 12px);
     max-height: calc(100% - 12px);
   }
 
   ul.stat {
-    display: block;
     font-size: 11px;
-    line-height: 1.1rem;
     padding: 0.25rem 0.5rem;
-  }
-
-  .stat li {
-    display: grid;
-    grid-template-columns: minmax(90px, 45%) 1fr;
-    column-gap: 6px;
-  }
-
-  .stat li .label,
-  .stat li .text {
-    display: block;
-    width: auto;
-    word-break: break-word;
-  }
-
-  .stat li.stat-section-title {
-    display: block;
-  }
-
-  .stat li.stat-section-title .title {
-    margin-left: 0;
   }
 
   .switch-field.mb {

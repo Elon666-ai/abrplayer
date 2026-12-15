@@ -12,6 +12,8 @@ let pageEmbeddedMode = false;
 let pagePreviewMode = '';
 let pageMode = 'auto'; // 'auto' | 'manual'
 let pageCdnLine = 'tencent'; // 'tencent' | 'ppcdn'
+let pageCdnChoice = 'auto'; // 'auto' | 'tencent' | 'ppcdn'
+let pageProtocol = 'webrtc';
 let ppcdnStatsVisible = false;
 // ppcdn audio-only: the ladder publishes a real Opus track (TRACKS_INFO) and
 // selecting it pauses video server-side - the ppcdn equivalent of tencent's
@@ -81,11 +83,55 @@ function normalizeCdnLine(value) {
   return value === 'ppcdn' ? 'ppcdn' : 'tencent';
 }
 
+function normalizeCdnChoice(value) {
+  return !value || value === 'auto' ? 'auto' : normalizeCdnLine(value);
+}
+
+function normalizePlaybackProtocol(value) {
+  return value === 'http-flv' || value === 'hls' ? value : 'webrtc';
+}
+
+function syncProtocolSelects() {
+  for (const id of ['protocol-select', 'manual-protocol-select']) {
+    const select = document.getElementById(id);
+    if (!select) continue;
+    select.value = pageProtocol;
+    if (typeof M !== 'undefined') {
+      M.FormSelect.getInstance(select)?.destroy();
+      M.FormSelect.init(select);
+    }
+  }
+  const address = document.getElementById('webrtc');
+  const example = pageProtocol === 'hls' ? 'https://…/stream.m3u8' : 'https://…/stream.flv';
+  if (address) address.placeholder = pageProtocol === 'webrtc' ? 'webrtc://' : example;
+  const path = document.getElementById('manual-path');
+  if (path) path.placeholder = pageProtocol === 'webrtc' ? 'live/demo1-fwh-tst' : `live/stream or ${example}`;
+}
+
+function setPlaybackProtocol(value) {
+  const protocol = normalizePlaybackProtocol(value);
+  if (protocol === pageProtocol) return;
+  cancelPlayAttempt();
+  pageProtocol = protocol;
+  lastPlayStats = null;
+  syncProtocolSelects();
+  restartCdnLine(pageCdnLine, false);
+}
+
+function preferredCdnLine() {
+  return normalizeCdnLine(getCookie('phil_preferred_cdn'));
+}
+
+function selectCdnLine(line) {
+  pageCdnLine = line;
+  console.log(`[CDN] Selected ${line} (mode=${pageCdnChoice})`);
+}
+
 function normalizeSiteName(siteName) {
   const value = (siteName || '').trim();
   if (SITE_OPTIONS.some(site => site.value === value)) return value;
   if (value === 'demo1') return 'studio_demo1';
-  if (value === 'demo2' || value === 'studio_gwp2w' || value === 'gwp2w') return 'studio_demo2';
+  if (value === 'demo2' || value === 'studio_demo2legacy' || value === 'demo2legacy') return 'studio_demo2';
   if (SITE_BY_STREAM[value]) return SITE_BY_STREAM[value];
   // Handle stream variant names like "demo2-fwv_standard", "demo2-fwv_standard_hevc"
   for (const [stream, site] of Object.entries(SITE_BY_STREAM)) {
@@ -309,7 +355,7 @@ function applyEmbeddedControlVisibility(params) {
    The parent page can change the playback selection without reloading the
    iframe by posting a command to this window. Supported shapes:
 
-     { type: 'abrplayer:set', site: 'studio_demo1', view: 'fwh', quality: 'standard' }
+     { type: 'abrplayer:set', site: 'studio_demo1', view: 'fwh', quality: 'standard', gameRound: '20251204001' }
      { type: 'abrplayer:site', value: 'studio_demo2' }
      { type: 'site', site: 'studio_demo2' }
      { action: 'setQuality', quality: 'high' }
@@ -330,6 +376,7 @@ function currentEmbedState() {
     view: pageViewName,
     quality: selectedQualityLevel(),
     cdn: pageCdnLine,
+    protocol: pageProtocol,
     mode: pageMode,
     embedded: pageEmbeddedMode,
     muted: typeof playerMuted !== 'undefined' ? !!playerMuted : false,
@@ -385,6 +432,9 @@ function emitEmbedEvent(type, extra) {
 const PLAY_RESULT_TIMEOUT_MS = 20000;
 const PPCDN_RESULT_TIMEOUT_MS = 30000;
 const PREVIEW_GRID_RESULT_TIMEOUT_MS = 30000;
+const CDN_STARTUP_TIMEOUT_MS = 30000;
+const CDN_RETRY_DELAY_MS = 90000;
+const CDN_PREFERENCE_DAYS = 8 / 24;
 
 let playResultSeq = 0;
 let playResultSettled = true;
@@ -396,6 +446,37 @@ let lastEmbedCommandId = '';
 let queuedPlayTrigger = 'ui';
 let queuedPlayRequestId = '';
 let ppcdnStartPollTimer = null;
+let cdnStartup = null;
+
+function cancelCdnStartup() {
+  if (cdnStartup) clearTimeout(cdnStartup.timer);
+  cdnStartup = null;
+}
+
+function tryOtherCdn(info) {
+  const startup = cdnStartup;
+  if (!startup) return false;
+  clearTimeout(startup.timer);
+  const next = pageCdnLine === 'tencent' ? 'ppcdn' : 'tencent';
+  console.warn(`[CDN] ${pageCdnLine} startup failed: ${info?.reason || 'unknown'}`);
+  if (!startup.tried.has(next)) {
+    const requestId = activePlayRequestId;
+    const trigger = activePlayTrigger;
+    Promise.resolve().then(() => {
+      if (cdnStartup !== startup) return;
+      setNextPlayTrigger(trigger, requestId);
+      restartCdnLine(next, true);
+    });
+    return true;
+  }
+  console.warn('[CDN] Both lines failed; retrying from tencent in 90 s.');
+  startup.timer = setTimeout(() => {
+    if (cdnStartup !== startup) return;
+    setNextPlayTrigger('cdn-retry');
+    restartCdnLine('tencent', false);
+  }, CDN_RETRY_DELAY_MS);
+  return false;
+}
 
 function setNextPlayTrigger(trigger, requestId) {
   queuedPlayTrigger = trigger || 'ui';
@@ -417,6 +498,9 @@ function clearPpcdnStartPoll() {
 }
 
 function beginPlayAttempt(trigger) {
+  tencentStallCount = 0;
+  resetTencentFpsStats();
+  lastPlayStats = null;
   playResultSeq += 1;
   clearPlayResultTimer();
   clearPpcdnStartPoll();
@@ -432,6 +516,7 @@ function beginPlayAttempt(trigger) {
 // Explicit stop / teardown: suppress the pending result without reporting an
 // error (the caller asked for the stop).
 function cancelPlayAttempt() {
+  cancelCdnStartup();
   clearPlayResultTimer();
   clearPpcdnStartPoll();
   playResultSettled = true;
@@ -449,16 +534,26 @@ function playResultPayload(extra) {
 
 function notifyPlaySuccess(info) {
   if (info && (info.audioOnly || /^[1-9]\d*x[1-9]\d*$/.test(info.resolution))) livePreview.stop();
+  const autoplayBlocked = !!info?.autoplayBlocked;
+  if (activePlayRequestId) {
+    cancelCdnStartup();
+    if (!autoplayBlocked && lastPlayStatus !== 'playing' && pagePreviewMode !== 'grid') {
+      setCookie('phil_preferred_cdn', pageCdnLine, CDN_PREFERENCE_DAYS);
+    }
+  }
   // A start that already timed out can still paint later (weak link, slow
   // handshake, ABR retry). The parent has seen onError and is showing its
   // failure state, so the late success must still be delivered: without it the
   // embed stays broken while the player is actually running underneath.
   const recovered = playResultSettled && lastPlayStatus === 'failed';
-  if (playResultSettled && !recovered) return;
+  if (playResultSettled && !recovered) {
+    if (lastPlayStatus === 'autoplay-blocked' && !autoplayBlocked) lastPlayStatus = 'playing';
+    return;
+  }
   playResultSettled = true;
   clearPlayResultTimer();
   clearPpcdnStartPoll();
-  lastPlayStatus = info && info.autoplayBlocked ? 'autoplay-blocked' : 'playing';
+  lastPlayStatus = autoplayBlocked ? 'autoplay-blocked' : 'playing';
   // Reveal either the playing video or the live preview behind a blocked player.
   if (typeof unfreezeLastFrame === 'function') unfreezeLastFrame();
   const payload = playResultPayload(Object.assign({ phase: 'playback' }, info || {}));
@@ -473,6 +568,7 @@ function notifyPlayFailure(info) {
   clearPlayResultTimer();
   clearPpcdnStartPoll();
   lastPlayStatus = 'failed';
+  if (tryOtherCdn(info)) return;
   // Do not keep the old frame up as if it were live when the switch failed.
   if (typeof unfreezeLastFrame === 'function') unfreezeLastFrame();
   const payload = playResultPayload(Object.assign({ phase: 'playback' }, info || {}));
@@ -481,15 +577,21 @@ function notifyPlayFailure(info) {
 }
 
 function notifyAutoplayBlocked(info) {
-  updateLivePreview(pageSiteName, pageViewName, selectedQualityLevel());
-  if (playResultSettled) return;
+  updateLivePreview({ immediate: true });
+  // A block can surface after the result timer already reported onError: the
+  // iOS SDK reports -2003 (and its `blocked` event) only once media is
+  // flowing, and a slow first attach can exceed the 20 s timeout. The parent
+  // is showing its failure mask by then, so the blocked success must still be
+  // delivered; notifyPlaySuccess() marks it recovered for exactly that case.
+  const lateAfterFailure = playResultSettled && lastPlayStatus === 'failed';
+  if (playResultSettled && !lateAfterFailure) return;
   // Safari requires a gesture for video. Let the parent enter the game while
   // the live preview loads, without claiming that media playback has started.
   const requestId = activePlayRequestId;
   const payload = playResultPayload(Object.assign({ phase: 'playback', reason: 'autoplay-blocked' }, info || {}));
   console.warn(`[Embed] onAutoplayBlocked request=${payload.requestId} trigger=${payload.trigger}`);
   emitEmbedEvent('onAutoplayBlocked', payload);
-  if (playResultSettled || activePlayRequestId !== requestId) return;
+  if ((playResultSettled && !lateAfterFailure) || activePlayRequestId !== requestId) return;
   notifyPlaySuccess(Object.assign({}, info || {}, {
     phase: 'autoplay-blocked',
     reason: 'autoplay-blocked',
@@ -509,11 +611,11 @@ function notifyMuteChange(muted) {
 
 function armPlayResultTimer(timeoutMs) {
   clearPlayResultTimer();
-  const attemptId = activePlayRequestId;
+  const attemptSeq = playResultSeq;
   const limit = timeoutMs || PLAY_RESULT_TIMEOUT_MS;
   playResultTimer = setTimeout(function () {
     playResultTimer = null;
-    if (playResultSettled || activePlayRequestId !== attemptId) return;
+    if (playResultSettled || playResultSeq !== attemptSeq) return;
     notifyPlayFailure({
       reason: 'timeout',
       message: `playback did not start within ${limit} ms`
@@ -563,6 +665,9 @@ function normalizeEmbedMessage(data) {
   if (quality !== undefined) command.quality = quality;
   if (cdn !== undefined) command.cdn = cdn;
   if (muted !== undefined) command.muted = muted;
+  if (fieldType === 'set' && typeof data.gameRound === 'string') {
+    command.gameRound = data.gameRound.trim();
+  }
   if (fieldType === 'play' || data.play === true) command.play = true;
   if (fieldType === 'getstate' || data.getState === true) command.getState = true;
 
@@ -588,6 +693,8 @@ async function applyEmbedCommand(command) {
   const commandId = `cmd-${++embedCommandSeq}`;
   lastEmbedCommandId = commandId;
 
+  if (pageEmbeddedMode && command.gameRound !== undefined) setPlaybackStatRound(command.gameRound);
+
   if (command.muted !== undefined) {
     const muted = isTruthyParam(command.muted);
     if (typeof setPlayerMuted === 'function') setPlayerMuted(muted, { persist: true });
@@ -602,9 +709,11 @@ async function applyEmbedCommand(command) {
   const currentQuality = selectedQualityLevel();
   const targetQuality = command.quality !== undefined ? normalizeQualityChoice(command.quality) : currentQuality;
   const qualityChanged = command.quality !== undefined && targetQuality !== currentQuality;
-  const targetCdn = command.cdn !== undefined ? normalizeCdnLine(command.cdn) : pageCdnLine;
+  const targetChoice = command.cdn === undefined ? pageCdnChoice : normalizeCdnChoice(command.cdn);
+  const choiceChanged = targetChoice !== pageCdnChoice;
+  const targetCdn = choiceChanged ? (targetChoice === 'auto' ? preferredCdnLine() : targetChoice) : pageCdnLine;
   const cdnChanged = targetCdn !== pageCdnLine;
-  const needsRestart = siteChanged || viewChanged || qualityChanged || cdnChanged || command.play;
+  const needsRestart = siteChanged || viewChanged || qualityChanged || choiceChanged || command.play;
 
   if (!needsRestart) {
     if (command.getState) postEmbedEvent('abrplayer:state', { requestId: commandId });
@@ -624,10 +733,12 @@ async function applyEmbedCommand(command) {
     clearSavedStreamChoice();
   }
   if (command.quality !== undefined) setCookie('phil_quality_choice', targetQuality, 1);
-  if (cdnChanged) setCookie('phil_cdn_line', targetCdn, 365);
-  pageCdnLine = targetCdn;
-
-  if (cdnChanged) syncCdnSelectValue();
+  cancelPlayAttempt();
+  if (choiceChanged) {
+    pageCdnChoice = targetChoice;
+    selectCdnLine(targetCdn);
+    syncCdnSelectValue();
+  }
 
   if (siteChanged || viewChanged) {
     livePreview.stop();
@@ -752,7 +863,7 @@ function syncCdnSelectValue() {
   ['cdn-line-select', 'cdn-line-select-manual'].forEach((id) => {
     const select = document.getElementById(id);
     if (!select) return;
-    select.value = pageCdnLine;
+    select.value = id === 'cdn-line-select' ? pageCdnChoice : pageCdnLine;
     if (typeof M !== 'undefined') {
       const inst = M.FormSelect.getInstance(select);
       if (inst) inst.destroy();
@@ -766,10 +877,15 @@ function populateCdnSelect() {
 }
 
 function setCdnLine(value) {
-  const next = normalizeCdnLine(value);
-  if (next === pageCdnLine) return;
-  pageCdnLine = next;
-  setCookie('phil_cdn_line', pageCdnLine, 365);
+  const choice = normalizeCdnChoice(value);
+  if (choice === pageCdnChoice) return;
+  cancelPlayAttempt();
+  pageCdnChoice = choice;
+  restartCdnLine(choice === 'auto' ? preferredCdnLine() : choice, false);
+}
+
+function restartCdnLine(line, continueCdnStartup) {
+  selectCdnLine(line);
   syncCdnSelectValue();
   if (pageMode === 'apidoc') return;
 
@@ -798,7 +914,7 @@ function setCdnLine(value) {
     $('#startPlay').trigger('click');
   } else {
     updateAutoWebrtcUrlPreview();
-    startSelectedQuality();
+    startSelectedQuality(continueCdnStartup);
   }
 }
 
@@ -831,8 +947,10 @@ function resetPpcdnQualitySelect(select) {
   }
   select.classList.add('browser-default');
   select.innerHTML = '';
-  select.add(new Option('Auto (ABR)', 'auto', true, true));
+  const isHttpStream = pageProtocol !== 'webrtc';
+  select.add(new Option(isHttpStream ? 'Source' : 'Auto (ABR)', 'auto', true, true));
   select.value = 'auto';
+  if (isHttpStream) select.disabled = true;
 }
 
 function populateQualitySelect() {
@@ -957,6 +1075,7 @@ let autoPreviewRequestId = 0;
 // capability detection cannot delay the visible signed URL.
 async function updateAutoWebrtcUrlPreview() {
   if (pageMode !== 'auto') return;
+  if (pageProtocol !== 'webrtc') return updateHttpStreamUrlPreview(false);
   if (pageCdnLine === 'ppcdn') {
     await updatePpcdnAutoWebrtcUrlPreview();
     return;
@@ -977,7 +1096,7 @@ async function updateAutoWebrtcUrlPreview() {
   const requestId = ++autoPreviewRequestId;
   let url = await getWebrtcUrlForLevel(level);
   if (!url) url = await getWebrtcUrl(playbackStream);
-  if (requestId !== autoPreviewRequestId || pageMode !== 'auto') return;
+  if (requestId !== autoPreviewRequestId || pageMode !== 'auto' || pageProtocol !== 'webrtc') return;
   const input = document.getElementById('webrtc');
   if (input) input.value = url || '';
 }
@@ -1058,13 +1177,30 @@ async function startLevelStream(level) {
   if (webrtcInput) webrtcInput.value = url;
   attachPlayer({
     source: url,
+    quality: level,
     audioOnly: false,
     audioOnlySourceStream: ''
   });
 }
 
-async function startSelectedQuality() {
-  updateLivePreview(pageSiteName, pageViewName, selectedQualityLevel());
+async function startSelectedQuality(continueCdnStartup = false) {
+  if (!continueCdnStartup) {
+    cancelCdnStartup();
+    if (pageCdnChoice === 'auto' && pageMode === 'auto') cdnStartup = { tried: new Set(), timer: null };
+  }
+  if (cdnStartup) {
+    const startup = cdnStartup;
+    startup.tried.add(pageCdnLine);
+    startup.timer = setTimeout(() => {
+      if (cdnStartup !== startup) return;
+      notifyPlayFailure({ reason: 'timeout', message: `CDN did not start within ${CDN_STARTUP_TIMEOUT_MS} ms` });
+    }, CDN_STARTUP_TIMEOUT_MS);
+  }
+  updateLivePreview();
+  if (pageProtocol !== 'webrtc') {
+    await startHttpStream(false);
+    return;
+  }
   if (pageCdnLine === 'ppcdn') {
     await startPpcdnQuality();
     return;
@@ -1083,6 +1219,8 @@ async function startSelectedQuality() {
 }
 
 async function selectSite(siteName) {
+  cancelPlayAttempt();
+  playRequestSeq++;
   livePreview.stop();
   const previousSiteName = pageSiteName;
   pageSiteName = normalizeSiteName(siteName);
@@ -1106,6 +1244,8 @@ async function selectSite(siteName) {
 }
 
 async function selectView(viewName) {
+  cancelPlayAttempt();
+  playRequestSeq++;
   livePreview.stop();
   const previousViewName = pageViewName;
   pageViewName = normalizeViewName(viewName);
@@ -1137,6 +1277,7 @@ async function startSiteAbr(siteName) {
   console.log('[Init] Checking capabilities...');
   await initStatApiConfig();
   await detectHevcCapability();
+  if (requestSeq !== playRequestSeq) return;
 
   if (siteName && normalizeSiteName(siteName) !== pageSiteName) {
     await selectSite(siteName);
@@ -1144,7 +1285,6 @@ async function startSiteAbr(siteName) {
   setStreamLadder(pageSiteName, streamNamesForPlayback(pageStreamNames));
   autoSelectActive = true;
   setCookie('phil_quality_choice', 'auto', 1);
-  ABRState.lastSwitchTime = Date.now();
 
   const restartQuality = savedAbrStartQuality();
   const pick = pickInitialAutoStream(restartQuality);
@@ -1195,6 +1335,7 @@ async function startSiteAbr(siteName) {
 }
 
 function setPageMode(mode) {
+  cancelPlayAttempt();
   livePreview.stop();
   playRequestSeq++;
   pageMode = mode === 'manual' ? 'manual' : 'auto';
@@ -1241,6 +1382,7 @@ function setPageMode(mode) {
 }
 
 function setApiDocPage() {
+  cancelPlayAttempt();
   livePreview.stop();
   playRequestSeq++;
   pageMode = 'apidoc';
@@ -1269,6 +1411,7 @@ let manualPreviewRequestId = 0;
 // input; does not attach a player. Guards against stale async responses when
 // the path is edited quickly or the user switches back to auto mode.
 async function updateManualWebrtcUrlPreview() {
+  if (pageProtocol !== 'webrtc') return updateHttpStreamUrlPreview(true);
   if (pageCdnLine === 'ppcdn') {
     await updatePpcdnManualWebrtcUrlPreview();
     return;
@@ -1284,11 +1427,15 @@ async function updateManualWebrtcUrlPreview() {
   const path = applyManualQualitySuffix(rawPath, selectedManualQualityLevel());
   const requestId = ++manualPreviewRequestId;
   const url = await getWebrtcUrlForPath(path);
-  if (requestId !== manualPreviewRequestId || pageMode !== 'manual') return;
+  if (requestId !== manualPreviewRequestId || pageMode !== 'manual' || pageProtocol !== 'webrtc') return;
   if (webrtcInput) webrtcInput.value = url || '';
 }
 
 async function startManualPath() {
+  if (pageProtocol !== 'webrtc') {
+    await startHttpStream(true);
+    return;
+  }
   if (pageCdnLine === 'ppcdn') {
     await startPpcdnManualPath();
     return;
@@ -1326,6 +1473,7 @@ async function startManualPath() {
       if (webrtcInput) webrtcInput.value = url;
       attachPlayer({
         source: url,
+        quality,
         audioOnly: quality === 'bottom',
         audioOnlySourceStream: ''
       });
@@ -1395,6 +1543,175 @@ function ppcdnBaseStream() {
   return streamBaseNameForSiteView(pageSiteName, pageViewName);
 }
 
+function validateHttpStreamUrl(value) {
+  let url;
+  try { url = new URL(value); } catch { throw new Error('An HTTP playback URL is required'); }
+  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) {
+    throw new Error('Playback requires an HTTP or HTTPS URL');
+  }
+  return url.href;
+}
+
+const TENCENT_HLS_ABR_TEMPLATE = 'httpflvabr';
+
+async function resolveHttpStreamSource(manual, protocol) {
+  const rawPath = manual ? (document.getElementById('manual-path')?.value || '').trim() : '';
+  const quality = manual ? selectedManualQualityLevel() : selectedQualityLevel();
+  const audioOnly = quality === 'bottom';
+  if (manual && !rawPath) throw new Error('Enter a stream path or playback URL');
+  if (manual && /^https?:\/\//i.test(rawPath)) {
+    const url = validateHttpStreamUrl(rawPath);
+    const stream = decodeURIComponent(new URL(url).pathname.split('/').pop() || '').replace(/\.(?:flv|m3u8)$/i, '');
+    return { url, stream, quality, audioOnly, connectionType: null };
+  }
+
+  if (pageCdnLine === 'ppcdn') {
+    const stream = manual ? rawPath.replace(/^\/+|\/+$/g, '').split('/').at(-1) : ppcdnBaseStream();
+    if (!stream) throw new Error('Select a PPCDN stream');
+    const url = await window.PpcdnPlayer.resolveHttpStreamUrl(stream, protocol);
+    return { url, stream, quality: 'auto', audioOnly: false, edgeNodeName: new URL(url).host };
+  }
+
+  if (!manual && protocol === 'hls' && quality === 'auto') {
+    const stream = streamBaseNameForSiteView(pageSiteName, pageViewName);
+    if (!stream) throw new Error('Select a Tencent stream');
+    const source = `${stream}_${TENCENT_HLS_ABR_TEMPLATE}`;
+    const url = await getTencentHttpStreamUrl({ stream: source }, protocol);
+    return { url: validateHttpStreamUrl(url), stream: source, quality, audioOnly };
+  }
+
+  const level = quality === 'auto' || audioOnly ? 'standard' : quality;
+  const path = manual ? applyManualQualitySuffix(rawPath.replace(/^\/+|\/+$/g, ''), quality) : '';
+  if (manual && !path) throw new Error('Enter a Tencent stream path');
+  const stream = manual ? path.split('/').at(-1) :
+    getBareStreamNameFromUrl(window.__abrLevelUrls?.[level]) || streamNameForPlayback(streamForQualityLevel(level));
+  if (!stream) throw new Error('Select a Tencent stream');
+  const url = await getTencentHttpStreamUrl(path ? { path } : { stream }, protocol);
+  return { url: validateHttpStreamUrl(url), stream, quality: audioOnly ? 'bottom' : level, audioOnly };
+}
+
+let httpStreamPreviewSeq = 0;
+
+async function updateHttpStreamUrlPreview(manual) {
+  const input = document.getElementById('webrtc');
+  if (!input) return;
+  const seq = ++httpStreamPreviewSeq;
+  const requestSeq = playRequestSeq;
+  const protocol = pageProtocol;
+  let url = '';
+  try { ({ url } = await resolveHttpStreamSource(manual, protocol)); } catch { /* Start reports resolution errors. */ }
+  if (seq === httpStreamPreviewSeq && requestSeq === playRequestSeq && pageProtocol === protocol) input.value = url;
+}
+
+async function startHttpStream(manual) {
+  beginPlayAttempt();
+  const requestSeq = ++playRequestSeq;
+  const protocol = pageProtocol;
+  const isCurrent = () => requestSeq === playRequestSeq && pageProtocol === protocol;
+  destroyPlayer();
+  currentWebrtcUrl = null;
+  lastPlayStats = null;
+  renderPlayStats(null);
+  autoSelectActive = false;
+  ppcdnAudioOnly = false;
+  armPlayResultTimer(PPCDN_RESULT_TIMEOUT_MS);
+  const startedAt = Date.now();
+
+  const fail = message => {
+    if (!isCurrent()) return;
+    console.warn(`[${protocol.toUpperCase()}] ${message}`);
+    destroyPlayer();
+    lastPlayStats = null;
+    renderPlayStats(null);
+    notifyPlayFailure({ reason: `${protocol}-error`, message });
+  };
+
+  try {
+    const { url, stream, quality, audioOnly, connectionType = 'edge-node', edgeNodeName } =
+      await resolveHttpStreamSource(manual, protocol);
+    if (!isCurrent()) return;
+    if (manual) {
+      const path = document.getElementById('manual-path').value.trim();
+      if (!/^https?:\/\//i.test(path)) setCookie('phil_manual_path', path, 1);
+    }
+    ABRState.currentStream = stream;
+    const input = document.getElementById('webrtc');
+    if (input) input.value = url;
+    const video = createVideoElementIfMissing();
+    if (!video) throw new Error('Playback video element is unavailable');
+    updateCanvasProfile(stream);
+    setVideoPlaybackVisible(!audioOnly);
+    applyPlayerAudioSettings();
+    reattachFrozenFrame();
+    if (audioOnly) renderAudioFallbackSnapshot(stream);
+    const playbackInfo = { stream, streamSource: stream, quality, audioOnly };
+    const stats = { connectionType, edgeNodeName, stallCount: 0 };
+    const sampleFps = createPlaybackFpsSampler();
+    const lowFpsStall = createLowFpsStallTracker();
+    showPlayStats(stats);
+
+    await window.HttpStreamPlayer.play(video, {
+      protocol, url, audioOnly,
+      onPlaying(first) {
+        if (!isCurrent()) return;
+        hideAutoplayBlockedPrompt();
+        startPlayDurationReporting(url);
+        if (!first) return;
+        const loadTimeMs = Date.now() - startedAt;
+        if (!audioOnly && video.videoWidth && video.videoHeight) {
+          stats.loadTimeMs = loadTimeMs;
+          showPlayStats(stats);
+        }
+        ApiPostStartPlay(url, true, 'ok', loadTimeMs, -1, supportsHEVC(), quality, protocol);
+        notifyPlaySuccess({ ...playbackInfo, loadTimeMs, resolution: `${video.videoWidth}x${video.videoHeight}` });
+      },
+      onPause() {
+        lowFpsStall.reset();
+        sampleFps(null);
+        stopPlayDurationReporting();
+      },
+      onLag(duration, bufferingSince) {
+        if (!isCurrent() || duration < PLAYBACK_LAG_REPORT_MS) return;
+        if (!lowFpsStall.countedBuffering(bufferingSince)) stats.stallCount++;
+        // A measured buffering event has its own duration and count. Start a
+        // fresh FPS window so those same stopped frames cannot count twice.
+        sampleFps(null);
+        showPlayStats(stats);
+        ApiPostPlayLag(url, duration);
+      },
+      onStats({ video: videoStats, audio, started, bufferingSince = null }) {
+        if (!isCurrent()) return;
+        const videoPlaying = started && !audioOnly && !document.hidden && !video.paused && videoStats?.resolution;
+        if (!videoPlaying) lowFpsStall.reset();
+        const presentedFrames = Number.isFinite(videoStats?.totalFrames)
+          ? videoStats.totalFrames - (videoStats.droppedFrames ?? 0) : null;
+        const frames = videoPlaying ? video.webkitDecodedFrameCount ?? presentedFrames : null;
+        const fps = sampleFps(frames);
+        if (lowFpsStall.observe(fps, bufferingSince)) logLowFpsStall(fps, ++stats.stallCount);
+        Object.assign(stats, {
+          videoCodec: videoStats?.codec,
+          resolution: videoStats?.resolution,
+          fps,
+          audioCodec: audio?.codec,
+        });
+        showPlayStats(stats);
+      },
+      onBlocked(resume) {
+        const prompt = document.getElementById('autoplay-blocked');
+        if (prompt) {
+          const button = prompt.querySelector('button');
+          if (button) button.onclick = resume;
+          prompt.hidden = false;
+        }
+        notifyAutoplayBlocked(playbackInfo);
+      },
+      onError: fail,
+    });
+  } catch (error) {
+    fail(error.message);
+  }
+}
+
 // ppcdn's play() promise resolves once the WHEP session is negotiated, not
 // when the first frame is painted. Poll the SDK's <video> to report the real
 // playback result.
@@ -1409,9 +1726,10 @@ function watchPpcdnPlaybackStart(streamName, startedAt) {
     });
     return;
   }
-  const attemptId = activePlayRequestId;
+  const attemptSeq = playResultSeq;
   const check = function () {
-    if (playResultSettled || activePlayRequestId !== attemptId) {
+    if (playResultSeq !== attemptSeq) return;
+    if (playResultSettled) {
       clearPpcdnStartPoll();
       return;
     }
@@ -1428,8 +1746,8 @@ function watchPpcdnPlaybackStart(streamName, startedAt) {
       });
     }
   };
-  check();
   ppcdnStartPollTimer = setInterval(check, 400);
+  check();
 }
 
 // The SDK labels the audio track "Audio Opus"; say "Audio only" instead so it
@@ -1467,6 +1785,7 @@ function watchPpcdnQualityOptions() {
 // the new layer, so reveal the player. It also refreshes the audio-only label
 // and the pinned id for the new session's ladder.
 window.onPpcdnTracksInfo = function (tracks, activeId) {
+  if (pageCdnLine !== 'ppcdn' || pageProtocol !== 'webrtc') return;
   const audio = (tracks || []).find(function (t) { return t && t.type === 'audio'; });
   ppcdnAudioTrackId = audio ? audio.id : null;
   labelPpcdnAudioOption();
@@ -1474,18 +1793,13 @@ window.onPpcdnTracksInfo = function (tracks, activeId) {
   if (!(typeof isFrameFrozen === 'function' && isFrameFrozen())) return;
   // Give the new layer a moment to actually paint before revealing it.
   setTimeout(function () {
-    if (typeof unfreezeLastFrame === 'function') unfreezeLastFrame();
+    if (pageProtocol === 'webrtc' && typeof unfreezeLastFrame === 'function') unfreezeLastFrame();
   }, 400);
 };
 
 // --- ppcdn layer ownership --------------------------------------------------
-// The pplayer SDK runs its own client-side ABR (abr-engine.mjs in the bundle:
-// an HTTP bandwidth probe that upgrades one ladder rung at a time and, on a
-// severe shortfall, downgrades straight to the rung the link can sustain;
-// executed through SELECT_LAYER). The page must not put a second algorithm on
-// top of it, so the only thing carried across session rebuilds here is the
-// layer the viewer pinned by hand; otherwise layer selection stays entirely
-// with the SDK, which also picks the initial layer (its 720p fast start).
+// The pplayer SDK selects its initial layer and runs its own WebRTC ABR.
+// The page restores the viewer's pinned layer across session rebuilds.
 function ppcdnStartQuality(streamName) {
   // A layer the viewer pinned by hand survives the session rebuild: the SDK
   // resolves the label against the new session's ladder and queues it until
@@ -1529,10 +1843,15 @@ function attachPpcdn(config, streamName) {
   // selection must be left to the SDK.
   const startQuality = ppcdnStartQuality(streamName);
   if (startQuality) playOptions.quality = startQuality;
+  const attemptSeq = playResultSeq;
+  const requestSeq = playRequestSeq;
+  const isCurrent = () => requestSeq === playRequestSeq && attemptSeq === playResultSeq && pageCdnLine === 'ppcdn';
   window.PpcdnPlayer.play(playOptions).then(function () {
+    if (!isCurrent()) return;
     if (typeof updateMuteButton === 'function') updateMuteButton();
     watchPpcdnPlaybackStart(streamName, startPlayTime);
   }).catch(function (err) {
+    if (!isCurrent()) return;
     console.error('[ppcdn] play failed:', err && err.message ? err.message : err);
     ABRState.lastErrorTime = Date.now();
     ABRState.lastErrorCode = err && err.message;
@@ -1559,6 +1878,7 @@ async function startPpcdnStream(streamName) {
   console.log('[Init] Checking capabilities...');
   await initStatApiConfig();
   await detectHevcCapability();
+  if (requestSeq !== playRequestSeq) return;
   autoSelectActive = true;
   ABRState.currentStream = streamName;
   setCookie('phil_stream_choice', streamName, 1);
@@ -1600,7 +1920,7 @@ function ppcdnControlChannelConnected() {
 }
 
 function rebuildPpcdnSessionAfterVisibility() {
-  if (pageCdnLine !== 'ppcdn') return;
+  if (pageCdnLine !== 'ppcdn' || pageProtocol !== 'webrtc') return;
   if (!window.PpcdnPlayer || typeof window.PpcdnPlayer.isActive !== 'function'
       || !window.PpcdnPlayer.isActive()) return;
   if (pageEmbeddedMode && pagePreviewMode === 'grid') return;
@@ -1624,6 +1944,7 @@ function rebuildPpcdnSessionAfterVisibility() {
 
 document.addEventListener('visibilitychange', function () {
   if (document.hidden) {
+    resetTencentFpsStats();
     ppcdnHiddenAt = Date.now();
     return;
   }
@@ -1687,7 +2008,7 @@ async function updatePpcdnAutoWebrtcUrlPreview() {
     return;
   }
   const config = await window.PpcdnPlayer.resolveConfig();
-  if (pageMode !== 'auto') return;
+  if (pageMode !== 'auto' || pageProtocol !== 'webrtc') return;
   input.value = config && config.appId ? `${config.appId}/${stream}` : stream;
 }
 
@@ -1702,12 +2023,13 @@ async function updatePpcdnManualWebrtcUrlPreview() {
   }
   const streamName = rawPath.split('/').filter(Boolean).pop() || rawPath.replace(/\//g, '_');
   const config = await window.PpcdnPlayer.resolveConfig();
-  if (pageMode !== 'manual') return;
+  if (pageMode !== 'manual' || pageProtocol !== 'webrtc') return;
   webrtcInput.value = config && config.appId ? `${config.appId}/${streamName}` : streamName;
 }
 
 function clearPreviewGridPlayers() {
   for (const player of previewGridPlayers) {
+    clearTencentIceTransport(player);
     try {
       if (player && typeof player.dispose === 'function') player.dispose();
       else if (player && typeof player.destroy === 'function') player.destroy();
@@ -1771,6 +2093,10 @@ function togglePreviewGridTileZoom(grid, tile) {
 }
 
 async function startPreviewGrid() {
+  if (pageProtocol !== 'webrtc') {
+    await startSelectedQuality();
+    return;
+  }
   if (pageCdnLine === 'ppcdn') {
     // ppcdn is a single simulcast stream, so the multi-stream preview grid
     // does not apply; just play it (the SDK owns its own video/stats).
@@ -1859,6 +2185,8 @@ async function startPreviewGrid() {
         sources: [url]
       });
       previewGridPlayers.push(player);
+      configureTencentIceTransport(player, spec.quality);
+      configureTencentPlayoutBuffer(player, 200);
       connectingTimer = setTimeout(function() {
         if (!tile.classList.contains('is-playing') && !tile.classList.contains('is-error')) {
           setPreviewTileState(tile, 'loading', 'connecting');
@@ -1905,6 +2233,13 @@ async function startPreviewGrid() {
     }
   }));
 }
+
+document.addEventListener('mousedown', function (event) {
+  // TCPlayer toggles playback on the video element's left mousedown.
+  if (event.button === 0 && event.target.matches?.('.live-stage video.vjs-tech')) {
+    event.stopPropagation();
+  }
+}, true);
 
 // The ppcdn SDK's own ABR owns layer selection. The page only records what
 // the viewer picked by hand - the layer label (track ids are session-scoped)
@@ -1982,6 +2317,10 @@ $('#cdn-line-select-manual').on('change', function() {
   setCdnLine($('#cdn-line-select-manual').val());
 });
 
+$('#protocol-select, #manual-protocol-select').on('change', function() {
+  setPlaybackProtocol(this.value);
+});
+
 $('#startPlay').on('click', async function() {
   if (typeof freezeLastFrame === 'function') freezeLastFrame();
   destroyPlayer();
@@ -2006,6 +2345,7 @@ $('#stopPlay').on('click', function() {
   autoSelectActive = false;
   if (monitorTimer) { clearInterval(monitorTimer); monitorTimer = null; }
   startPlayTime = 0;
+  lastPlayStats = null;
 
   $('.stat-info').hide();
   $('ul.stat').empty();
@@ -2053,126 +2393,202 @@ $('#manual-quality-select').on('change', async function() {
 });
 
 let lastPlayStats = null;
-let lastVideoStats = null;
-let lastAudioStats = null;
+let tencentStallCount = 0;
+let tencentStats = null;
 
-function onPlayStats(data) {
-  lastPlayStats = data || null;
-  const stream = typeof ABRState !== 'undefined' ? ABRState.currentStream : '';
-  const video = data && data.video;
-  const audio = extractAudioStats(data);
-  const now = Date.now();
-
-  if (hasStatData(video)) {
-    lastVideoStats = { stream, data: video, updatedAt: now };
-  }
-  if (hasStatData(audio)) {
-    lastAudioStats = { stream, data: audio, updatedAt: now };
-  }
-  renderPlayStats(lastPlayStats);
+function showPlayStats(stats) {
+  lastPlayStats = stats;
+  renderPlayStats(stats);
 }
 
-function renderPlayStats(data) {
-  const audioOnly = isCurrentAudioOnly();
-  const statSections = [
-    { title: 'Video', data: buildVideoStatData(data, audioOnly) },
-    { title: 'Audio', data: buildAudioStatData(data, audioOnly) }
-  ];
-  let ulHtml = '';
-
-  statSections.forEach(function(section) {
-    ulHtml += `<li class="stat-section-title"><div class="title">${section.title}</div></li>`;
-    if (!section.data || Object.keys(section.data).length === 0) {
-      ulHtml += `<li><div class="label">status</div><div class="text">No data</div></li>`;
-      return;
-    }
-
-    Object.keys(section.data).forEach(function(key) {
-      const val = formatStatValue(key, section.data[key]);
-      ulHtml += `<li><div class="label">${escapeStatText(key)}</div><div class="text">${escapeStatText(val)}</div></li>`;
-    });
-  });
-  $('ul.stat').html(ulHtml);
-}
-
-function isCurrentAudioOnly() {
-  try {
-    return typeof isAudioOnlyStream === 'function' && typeof ABRState !== 'undefined' &&
-      isAudioOnlyStream(ABRState.currentStream, currentWebrtcUrl);
-  } catch(e) {
-    return false;
-  }
-}
-
-function buildVideoStatData(data, audioOnly) {
-  if (audioOnly && typeof ABRState !== 'undefined') {
-    return {
-      status: 'audio-only stream',
-      stream: ABRState.currentStream || '-',
-      receiveVideo: false
+function refreshTencentPlayStats(player) {
+  if (pageProtocol !== 'webrtc' || player !== tcplayer) return;
+  if (tencentStats?.player !== player) {
+    tencentStats = {
+      player, sampleFps: createPlaybackFpsSampler(), lowFpsStall: createLowFpsStallTracker(),
+      data: { connectionType: 'edge-node' },
     };
+    player.on('pause', () => resetTencentFpsStats(player));
   }
-  if (data && data.video && Object.keys(data.video).length > 0) return data.video;
-  if (lastVideoStats && lastVideoStats.data) return lastVideoStats.data;
-  return data && data.video;
+  const stats = tencentStats.data;
+  stats.stallCount = tencentStallCount;
+  stats.loadTimeMs = player.__abrVideoLoadTimeMs;
+  showPlayStats(stats);
 }
 
-function buildAudioStatData(data, audioOnly) {
-  const audio = extractAudioStats(data);
-  if (hasStatData(audio)) return audio;
-  if (lastAudioStats && lastAudioStats.data &&
-      (typeof ABRState === 'undefined' || lastAudioStats.stream === ABRState.currentStream)) {
-    return Object.assign({}, lastAudioStats.data, {
-      statsSource: 'cached current stream audio stats',
-      statsAgeSeconds: Math.round((Date.now() - lastAudioStats.updatedAt) / 1000)
-    });
+function resetTencentFpsStats(player = tencentStats?.player) {
+  if (!tencentStats || tencentStats.player !== player) return;
+  resetTencentMediaQuality(player);
+  player.__abrUpgradeTrialMonitorAt = 0;
+  player.__abrStatsSample = (player.__abrStatsSample || 0) + 1;
+  tencentStats.sampleFps(null);
+  tencentStats.lowFpsStall.reset();
+  tencentStats.previousVideoReport = null;
+  tencentStats.previousAudioReport = null;
+  tencentStats.data.fps = null;
+}
+
+function tencentBufferingSince(player) {
+  const since = Math.min(player.__abrBufferingSince || Infinity, player.__abrVideoStallSince || Infinity);
+  return Number.isFinite(since) ? since : null;
+}
+
+function onTencentPlaybackStall(player) {
+  if (pageProtocol !== 'webrtc' || player !== tcplayer) return;
+  if (tencentStats?.player === player) {
+    if (!tencentStats.lowFpsStall.countedBuffering(tencentBufferingSince(player))) tencentStallCount++;
+    player.__abrStatsSample = (player.__abrStatsSample || 0) + 1;
+    tencentStats.sampleFps(null);
+  } else {
+    tencentStallCount++;
   }
-  if (!audioOnly || typeof ABRState === 'undefined') return data && data.audio;
-  return {
-    status: 'No active audio stats from Tencent player',
-    stream: ABRState.currentStream || '-',
-    quality: 'bottom',
-    codec: 'OPUS',
-    receiveAudio: true,
-    receiveVideo: false,
-    lastPlayerError: ABRState.lastErrorCode || '-',
-    lastErrorAt: ABRState.lastErrorTime ? new Date(ABRState.lastErrorTime).toISOString() : '-'
+  refreshTencentPlayStats(player);
+}
+
+function logTencentDecodeSample(report, previous, audio, previousAudio, pair) {
+  const elapsed = (report?.timestamp - previous?.timestamp) / 1000;
+  if (!(elapsed > 0 && elapsed <= 3)) return;
+  const delta = (key, current = report, prior = previous) => {
+    const value = current?.[key] - prior?.[key];
+    return Number.isFinite(value) && value >= 0 ? value : null;
   };
+  const perFrameMs = (value, frames) => value !== null && frames > 0 ? (value * 1000 / frames).toFixed(1) : '-';
+  const decoded = delta('framesDecoded');
+  const emitted = delta('jitterBufferEmittedCount');
+  const sameAudioReport = audio?.id && audio.id === previousAudio?.id;
+  const audioEmitted = sameAudioReport ? delta('jitterBufferEmittedCount', audio, previousAudio) : null;
+  const audioTarget = sameAudioReport ? delta('jitterBufferTargetDelay', audio, previousAudio) : null;
+  const audioMin = sameAudioReport ? delta('jitterBufferMinimumDelay', audio, previousAudio) : null;
+  const avOffset = audio?.estimatedPlayoutTimestamp > 0 && report.estimatedPlayoutTimestamp > 0
+    ? (audio.estimatedPlayoutTimestamp - report.estimatedPlayoutTimestamp).toFixed(1) : '-';
+  const rtt = pair?.currentRoundTripTime > 0 ? (pair.currentRoundTripTime * 1000).toFixed(1) : '-';
+  console.log(`[Tencent-Decode] interval=${elapsed.toFixed(2)}s received=${delta('framesReceived') ?? '-'} ` +
+    `jitterOut=${emitted ?? '-'} decoded=${decoded ?? '-'} dropped=${delta('framesDropped') ?? '-'} ` +
+    `jitterDelayMs=${perFrameMs(delta('jitterBufferDelay'), emitted)} ` +
+    `jitterTargetMs=${perFrameMs(delta('jitterBufferTargetDelay'), emitted)} ` +
+    `jitterMinMs=${perFrameMs(delta('jitterBufferMinimumDelay'), emitted)} ` +
+    `decodeMsPerFrame=${perFrameMs(delta('totalDecodeTime'), decoded)} rttMs=${rtt} ` +
+    `audioTargetMs=${perFrameMs(audioTarget, audioEmitted)} audioMinMs=${perFrameMs(audioMin, audioEmitted)} ` +
+    `audioMinusVideoMs=${avOffset} nack=${delta('nackCount') ?? '-'} pli=${delta('pliCount') ?? '-'}`);
 }
 
-function extractAudioStats(data) {
-  if (!data) return null;
-  const candidates = [
-    data.audio,
-    data.audioStats,
-    data.webrtc && data.webrtc.audio,
-    data.stats && data.stats.audio
-  ];
-  for (let i = 0; i < candidates.length; i++) {
-    if (hasStatData(candidates[i])) return candidates[i];
+async function onPlayStats(data, player) {
+  if (pageProtocol !== 'webrtc' || player !== tcplayer) return;
+  const sample = player.__abrStatsSample = (player.__abrStatsSample || 0) + 1;
+  const pc = getTencentPlaybackPeer(player);
+  let rtcStats;
+  try {
+    rtcStats = await pc?.getStats();
+  } catch { /* TCPlayer may be replacing the peer connection. */ }
+  if (pageProtocol !== 'webrtc' || player !== tcplayer || sample !== player.__abrStatsSample ||
+    pc !== getTencentPlaybackPeer(player)) return;
+
+  let video;
+  let audio;
+  let transport;
+  let selectedPair;
+  const nominatedPairs = [];
+  rtcStats?.forEach(report => {
+    if (report.type === 'inbound-rtp' && !report.isRemote) {
+      const kind = report.kind || report.mediaType;
+      if (kind === 'video') video = report;
+      if (kind === 'audio') audio = report;
+    } else if (report.type === 'transport' && report.selectedCandidatePairId) {
+      transport ??= report;
+    } else if (report.type === 'candidate-pair' && report.state === 'succeeded') {
+      if (report.selected) selectedPair = report;
+      if (report.nominated) nominatedPairs.push(report);
+    }
+  });
+  const mediaTransport = rtcStats?.get(video?.transportId || audio?.transportId) || transport;
+  const pair = rtcStats?.get(mediaTransport?.selectedCandidatePairId) || selectedPair ||
+    (nominatedPairs.length === 1 ? nominatedPairs[0] : null);
+  const codec = report => rtcStats?.get(report?.codecId)?.mimeType?.split('/')[1];
+  const audioOnly = localAudioOnlyMode || isAudioOnlyStream(ABRState.currentStream, currentWebrtcUrl);
+  const width = audioOnly ? 0 : player.videoWidth() || video?.frameWidth;
+  const height = audioOnly ? 0 : player.videoHeight() || video?.frameHeight;
+  const audioData = data?.audio || data?.audioStats || data?.webrtc?.audio || data?.stats?.audio;
+  const videoPlaying = !audioOnly && !document.hidden && !player.paused() && canReportTencentStall(player);
+  const videoFrames = !videoPlaying
+    ? null : video?.framesDecoded ?? data?.video?.framesDecoded;
+  const toKbps = bitrate => Number.isFinite(bitrate) ? bitrate / 1000 : null;
+
+  if (tencentStats?.player !== player) refreshTencentPlayStats(player);
+  if (tencentStats.peer !== pc || tencentStats.videoId !== video?.id) {
+    tencentStats.peer = pc;
+    tencentStats.videoId = video?.id;
+    tencentStats.iceProtocol = null;
+    tencentStats.sampleFps(null);
+    tencentStats.previousVideoReport = null;
+    tencentStats.previousAudioReport = null;
   }
-  if (!data.video && looksLikeAudioStats(data)) return data;
-  return null;
-}
-
-function hasStatData(value) {
-  return !!(value && typeof value === 'object' && Object.keys(value).length > 0);
-}
-
-function looksLikeAudioStats(value) {
-  if (!value || typeof value !== 'object') return false;
-  return ['audioLevel', 'sampleRate', 'audioBitrate'].some(function(key) {
-    return value[key] !== undefined && value[key] !== null && value[key] !== '';
+  const iceProtocol = rtcStats?.get(pair?.remoteCandidateId)?.protocol ||
+    rtcStats?.get(pair?.localCandidateId)?.protocol;
+  if (iceProtocol && tencentStats.iceProtocol !== iceProtocol) {
+    tencentStats.iceProtocol = iceProtocol;
+    console.log(`[Tencent-ICE] transport=${iceProtocol} stream=${ABRState.currentStream || '-'}`);
+  }
+  const previousVideo = tencentStats.previousVideoReport;
+  const previousAudio = tencentStats.previousAudioReport;
+  tencentStats.previousVideoReport = videoPlaying ? video : null;
+  tencentStats.previousAudioReport = videoPlaying ? audio : null;
+  if (!videoPlaying) tencentStats.lowFpsStall.reset();
+  const fps = tencentStats.sampleFps(videoFrames);
+  if (tencentStats.lowFpsStall.observe(fps, tencentBufferingSince(player))) {
+    logLowFpsStall(fps, ++tencentStallCount);
+    logTencentDecodeSample(video, previousVideo, audio, previousAudio, pair);
+  }
+  Object.assign(tencentStats.data, {
+    videoCodec: audioOnly ? null : codec(video),
+    resolution: width && height ? `${width}x${height}` : null,
+    videoKbps: audioOnly ? null : toKbps(data?.video?.bitrate),
+    fps,
+    audioCodec: codec(audio),
+    audioKbps: toKbps(audioData?.bitrate ?? audioData?.audioBitrate),
+    jitterMs: Number.isFinite(audio?.jitter) ? audio.jitter * 1000 : null,
+    rttMs: pair?.currentRoundTripTime > 0 ? pair.currentRoundTripTime * 1000 : null,
+  });
+  refreshTencentPlayStats(player);
+  observeTencentMediaQuality(player, {
+    peer: pc, pairId: pair?.id, protocol: iceProtocol, video, audio, audioOnly, fps,
+    rtt: pair?.currentRoundTripTime
   });
 }
 
-function formatStatValue(key, value) {
-  if (value === null || value === undefined || value === '') return '-';
-  if (key === 'bitrate' && Number.isFinite(Number(value))) {
-    return `${(Number(value) / 1000).toFixed(0)} kbps`;
-  }
-  if (typeof value === 'object') return JSON.stringify(value);
-  return String(value);
+function renderPlayStats(stats) {
+  const data = stats || {};
+  const metric = (value, unit, digits = 0) =>
+    Number.isFinite(value) && value >= 0 ? `${value.toFixed(digits)}${unit}` : null;
+  const sections = [
+    ['Connection', {
+      Type: data.connectionType,
+      'edge-node-name': data.edgeNodeName,
+    }],
+    ['Video', {
+      Codec: data.videoCodec,
+      Resolution: data.resolution,
+      'Recv Bitrate': metric(data.videoKbps, ' kbps'),
+      'FPS (5s avg)': metric(data.fps, '', 1),
+    }],
+    ['Audio', {
+      Codec: data.audioCodec,
+      'Recv Bitrate': metric(data.audioKbps, ' kbps'),
+      Jitter: metric(data.jitterMs, ' ms', 1),
+    }],
+    ['Network', {
+      'Video Load Time': metric(data.loadTimeMs, ' ms'),
+      'RTT (media)': data.rttMs > 0 && data.rttMs < 1 ? '<1 ms' : metric(data.rttMs, ' ms', 1),
+      'P2P Delay': null,
+      'Stall Count': metric(data.stallCount, ''),
+    }],
+  ];
+
+  $('ul.stat').html(sections.map(([title, rows]) => {
+    const html = Object.entries(rows).map(([label, value]) =>
+      `<div class="stat-row"><span class="stat-key">${label}:</span><span class="stat-val">${escapeStatText(value || 'N/A')}</span></div>`
+    ).join('');
+    return `<li class="stat-group"><div class="stat-title">${title}</div>${html}</li>`;
+  }).join(''));
 }
 
 function escapeStatText(value) {
@@ -2185,7 +2601,7 @@ function escapeStatText(value) {
 }
 
 $('#snapshotPlay').on('click', function() {
-  if (pageCdnLine === 'ppcdn') {
+  if (pageCdnLine === 'ppcdn' && pageProtocol === 'webrtc') {
     window.PpcdnPlayer.snapshot().catch(function(){});
     return;
   }
@@ -2215,7 +2631,7 @@ function updateRecordStatus() {
 }
 
 $('#recordPlay').on('click', function() {
-  if (pageCdnLine === 'ppcdn') {
+  if (pageCdnLine === 'ppcdn' && pageProtocol === 'webrtc') {
     window.PpcdnPlayer.record().catch(function(){});
     return;
   }
@@ -2233,7 +2649,7 @@ $('#recordPlay').on('click', function() {
 });
 
 $('#showStat').on('click', function() {
-  if (pageCdnLine === 'ppcdn') {
+  if (pageCdnLine === 'ppcdn' && pageProtocol === 'webrtc') {
     ppcdnStatsVisible = !ppcdnStatsVisible;
     window.PpcdnPlayer.toggleStats(ppcdnStatsVisible);
     return;
@@ -2255,12 +2671,14 @@ $('#playerVolume').on('input', function() {
 });
 $('.close-icon').on('click', function() { $('.stat-info').hide(); });
 $('#enterFullScreen').on('click', function() {
-  if (pageCdnLine === 'ppcdn') {
+  if (pageCdnLine === 'ppcdn' && pageProtocol === 'webrtc') {
     window.PpcdnPlayer.fullscreen().catch(function(){});
     return;
   }
   try {
-    if (tcplayer) tcplayer.requestFullscreen(true);
+    const presentationFullscreen = pageProtocol === 'webrtc' && window.WebRtcPresentation?.fullscreen();
+    if (presentationFullscreen) presentationFullscreen.catch(() => {});
+    else if (tcplayer) tcplayer.requestFullscreen(true);
     else {
       const vid = getActiveVideoElement();
       if (vid && typeof vid.requestFullscreen === 'function') vid.requestFullscreen();
@@ -2268,12 +2686,12 @@ $('#enterFullScreen').on('click', function() {
   } catch(e){}
 });
 
-function updateLivePreview(site, view, quality) {
-  if (pageMode !== 'auto' || (pageEmbeddedMode && pagePreviewMode === 'grid') || quality === 'bottom') {
+function updateLivePreview(options) {
+  if (pageMode !== 'auto' || (pageEmbeddedMode && pagePreviewMode === 'grid') || selectedQualityLevel() === 'bottom') {
     livePreview.stop();
     return;
   }
-  livePreview.start(normalizeSiteName(site), normalizeViewName(view));
+  livePreview.start(pageSiteName, pageViewName, options);
 }
 
 document.addEventListener('DOMContentLoaded', async function() {
@@ -2284,13 +2702,16 @@ document.addEventListener('DOMContentLoaded', async function() {
     if (typeof initRecordDurationConfig === 'function') initRecordDurationConfig();
     const params = new URLSearchParams(window.location.search);
     applyEmbeddedMode(params);
-    pageCdnLine = normalizeCdnLine(params.get('cdn') || getCookie('phil_cdn_line') || 'tencent');
+    initPlaybackStatContext(params);
+    pageProtocol = normalizePlaybackProtocol(params.get('protocol'));
+    syncProtocolSelects();
+    pageCdnChoice = normalizeCdnChoice(params.get('cdn'));
+    selectCdnLine(pageCdnChoice === 'auto' ? preferredCdnLine() : pageCdnChoice);
     populateCdnSelect();
     const querySite = params.get('site') || '';
     const site = querySite || getCookie('phil_site_choice') || currentSiteName;
     const view = params.get('view') || viewNameFromStream(params.get('high') || querySite) || defaultViewForSite(site);
     const quality = params.get('quality');
-    updateLivePreview(site, view, normalizeQualityChoice(quality || getCookie('phil_quality_choice')));
     await initStatApiConfig();
     if (quality) setCookie('phil_quality_choice', normalizeQualityChoice(quality), 1);
     await populateStreamSelect(site, view);
@@ -2326,4 +2747,4 @@ document.addEventListener('DOMContentLoaded', async function() {
     }
     markEmbedControlReady();
 });
-window.addEventListener('beforeunload', function(){ destroyPlayer(); });
+window.addEventListener('beforeunload', function(){ cancelPlayAttempt(); destroyPlayer(); });

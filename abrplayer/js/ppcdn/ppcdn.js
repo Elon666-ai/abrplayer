@@ -34,6 +34,8 @@ window.PpcdnPlayer = (function () {
         volume: 1
     };
     let creatingPromise = null;
+    let playbackGeneration = 0;
+    let statSessionSource = null;
 
     function applyMutePreference(player) {
         if (!player || typeof state.muted !== 'boolean') return;
@@ -54,7 +56,7 @@ window.PpcdnPlayer = (function () {
         // (RTT, loss, decoded FPS, availableIncomingBitrate) - it no longer
         // downloads a probe asset, so the old __pplayerBwProbeUrls hook is gone.
         // Layer decisions stay entirely inside the SDK.
-        const mod = await import(scriptBase + 'pplayer-sdk.js?v=1.0.45');
+        const mod = await import(scriptBase + 'pplayer-sdk.js?v=1.0.73');
         state.PPPlayer = (mod && (mod.default || mod.PPPlayer)) || window.PPPlayer;
         state.ready = true;
     }
@@ -70,6 +72,19 @@ window.PpcdnPlayer = (function () {
                     // Fill the fixed-aspect container (see applyCanvasLayout) and
                     // don't fall back to the SDK's own 16:9 aspect.
                     height: '100%',
+                    onPlaySessionStart: function (whepUrl, loadTime, quality) {
+                        if (!whepUrl) return;
+                        statSessionSource = whepUrl;
+                        ApiPostStartPlay(whepUrl, true, 'ok', loadTime, -1, supportsHEVC(), quality);
+                    },
+                    onPlaySessionEnd: function (playDuration) {
+                        const source = statSessionSource;
+                        statSessionSource = null;
+                        if (source) ApiPostEndPlay(source, playDuration);
+                    },
+                    onPlaybackLag: function (whepUrl, lagDuration) {
+                        if (state.active && whepUrl) ApiPostPlayLag(whepUrl, lagDuration);
+                    },
                     // The SDK owns its own #quality-select and switches layers
                     // internally. Hand the track update to the page so the
                     // frozen cover from a quality switch can be revealed.
@@ -127,6 +142,59 @@ window.PpcdnPlayer = (function () {
         }
     }
 
+    const HTTP_STREAM_CODEC = 'h264';
+
+    async function requestHttpStreamBase(streamName) {
+        const config = await resolveConfig();
+        if (!config) throw new Error('PPCDN appId/ppcenter config is missing');
+
+        const codec = HTTP_STREAM_CODEC;
+        const linkUrl = new URL('/v1/play/link', config.ppcenter);
+        const linkBody = { appId: config.appId, streamName };
+        const headers = { 'Content-Type': 'application/json' };
+        const requestLink = body => fetch(linkUrl, { method: 'POST', headers, body: JSON.stringify(body) });
+        let response = await requestLink({ ...linkBody, decision: { codec, preferP2P: false } });
+        let link = await response.json().catch(() => null);
+        if (response.status === 503 && link?.code === 'no_edge_available') {
+            response = await requestLink(linkBody);
+            link = await response.json().catch(() => null);
+        }
+        if (!response.ok) throw new Error(`PPCDN play link failed (HTTP ${response.status})`);
+
+        let decision = link?.decision;
+        if (!decision) {
+            if (!link?.txTime || !link?.txSecret) throw new Error('PPCDN play link did not include a viewer token');
+            const clientId = globalThis.crypto?.randomUUID?.() || `abrplayer-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+            response = await fetch(new URL('/v1/play/requests', config.ppcenter), {
+                method: 'POST',
+                headers: { ...headers, Authorization: `Bearer ${config.appId}:${link.txTime}:${link.txSecret}` },
+                body: JSON.stringify({ streamName, clientId, codec, capabilities: ['whep'] })
+            });
+            if (!response.ok) throw new Error(`PPCDN play decision failed (HTTP ${response.status})`);
+            decision = await response.json();
+        }
+
+        if (!decision?.edgeStreamUrl) throw new Error('PPCDN play decision did not include an edge stream URL');
+        const url = new URL(decision.edgeStreamUrl);
+        if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password ||
+            !url.searchParams.get('txTime') || !url.searchParams.get('txSecret')) {
+            throw new Error('PPCDN play decision did not include a signed HTTP edge stream URL');
+        }
+        return url.href;
+    }
+
+    const pendingHttpStreamBases = new Map();
+    async function resolveHttpStreamUrl(streamName, protocol) {
+        if (!pendingHttpStreamBases.has(streamName)) {
+            const request = requestHttpStreamBase(streamName).finally(() => pendingHttpStreamBases.delete(streamName));
+            pendingHttpStreamBases.set(streamName, request);
+        }
+        const url = new URL(await pendingHttpStreamBases.get(streamName));
+        const extension = protocol === 'hls' ? 'm3u8' : 'flv';
+        url.pathname = `${url.pathname.replace(/\/+$/, '')}/${HTTP_STREAM_CODEC}.${extension}`;
+        return url.href;
+    }
+
     function setVisible(visible) {
         const ppcdnEl = document.getElementById('ppcdn-player');
         const txEl = document.getElementById('local-video');
@@ -135,7 +203,9 @@ window.PpcdnPlayer = (function () {
     }
 
     async function play(options) {
+        const generation = ++playbackGeneration;
         const player = await ensurePlayer();
+        if (generation !== playbackGeneration) return;
         applyCanvasLayout(options && options.streamName);
         setVisible(true);
         // Move a pinned last-frame cover onto the ppcdn container (or keep it
@@ -153,14 +223,17 @@ window.PpcdnPlayer = (function () {
         applyVolumePreference();
         state.active = true;
         const result = await player.play(options);
+        if (generation !== playbackGeneration) return;
         applyMutePreference(player);
         applyVolumePreference();
         return result;
     }
 
     function destroy() {
+        playbackGeneration++;
         const wasActive = state.active;
         state.active = false;
+        if (wasActive) window.WebRtcPresentation?.detach();
         setVisible(false);
         // Only tear the SDK down when the ppcdn player was actually running.
         // Its synchronous stopStream() unconditionally resets #quality-select
@@ -199,7 +272,7 @@ window.PpcdnPlayer = (function () {
 
     async function fullscreen() {
         if (!state.player) return;
-        return state.player.fullscreen();
+        return window.WebRtcPresentation?.fullscreen() || state.player.fullscreen();
     }
 
     async function snapshot() {
@@ -226,6 +299,7 @@ window.PpcdnPlayer = (function () {
         ensureModule: ensureModule,
         ensurePlayer: ensurePlayer,
         resolveConfig: resolveConfig,
+        resolveHttpStreamUrl: resolveHttpStreamUrl,
         play: play,
         destroy: destroy,
         switchQuality: switchQuality,

@@ -25,7 +25,7 @@ http://127.0.0.1:8080/
 ```
 
 普通播放页进入后自动静音播放，点击音量按钮可开启声音；从 Manual Play 或 API Document 切回 Auto Play 也会立即播放当前选择。
-进入普通页面或单路游戏 iframe 时会先请求当前现场、视角的无声直播预览图，即使首次访问也可显示。预览约每秒更新 5 帧，视频起播后自动收起。iOS Safari 低电量模式下可继续观看预览，也可点击画面重试播放。预览帧超过 1.5 秒未更新时会清空。
+普通页面和单路游戏 iframe 在尝试播放 2 秒后仍未出画时，开始请求当前现场和视角的无声直播预览图。浏览器明确阻止自动播放时立即请求预览。预览约每秒更新 5 帧，视频出画后自动收起。iOS Safari 低电量模式下可继续观看预览，也可点击画面重试播放。预览帧超过 1.5 秒未更新时会清空。
 
 内嵌单路播放器带 `autoplay=1` 时同时尝试自动静音播放视频。纯音频档、手动流地址和 multipusher 的 `preview=grid` 使用各自的播放界面。仅预览图片正常显示不会触发 `onSuccess`；若浏览器明确阻止自动播放，则回传带 `autoplayBlocked: true`、`playbackStarted: false` 的 `onSuccess`，方便游戏先进入。
 
@@ -90,7 +90,7 @@ frame.contentWindow.postMessage({ action: 'setQuality', quality: 'economic' }, '
 | `site` | `studio_demo1`、`studio_demo2`，或流名/`demo1-fwh` 等 | 切换现场；单独切换 site 时会使用该 site 的默认 view。 |
 | `view` | `fwh`、`fwv` | 切换横屏/竖屏视角。 |
 | `quality` | `auto`、`original`、`high`、`standard`、`economic`、`bottom` / `audio-only` | 切换质量档位。 |
-| `cdn` | `tencent`、`ppcdn` | 切换 CDN 线路。 |
+| `cdn` | `auto`、`tencent`、`ppcdn` | 自动选择或固定 CDN 线路。 |
 | `muted` | `true` / `false` / `1` / `0` | 设置静音。 |
 | `type: 'abrplayer:play'` | - | 用当前选择重新起播。 |
 | `type: 'abrplayer:getState'` | - | 请求播放器回传当前状态。 |
@@ -138,7 +138,7 @@ window.addEventListener('message', function (event) {
 
 ### `GET /api/settings/app-env`
 
-返回当前 AbrPlayer 运行环境和外部 StatAPI base URL。播放器加载或播放前会请求该接口，并用 `baseUrl` 拼接埋点接口。
+返回管理后台配置的 AbrPlayer 运行环境和外部 StatAPI base URL。
 
 成功响应：
 
@@ -148,8 +148,8 @@ window.addEventListener('message', function (event) {
   "msg": "OK",
   "data": {
     "env": "test",
-    "domain": "https://lotto-videostat.gelotto-test.com",
-    "baseUrl": "https://lotto-videostat.gelotto-test.com"
+    "domain": "https://stat-test.example.com",
+    "baseUrl": "https://stat-test.example.com"
   }
 }
 ```
@@ -158,12 +158,12 @@ window.addEventListener('message', function (event) {
 
 | env | StatAPI base URL |
 | --- | --- |
-| `test` | `https://lotto-videostat.gelotto-test.com` |
-| `uat` | `https://lotto-videostat.gelotto-uat.com` |
-| `stag` | `https://lotto-videostat.numericgame.io` |
-| `prod` | `https://lotto-videostat.numericgame.ph` |
+| `test` | `https://stat-test.example.com` |
+| `uat` | `https://stat-uat.example.com` |
+| `stag` | `https://stat-stag.example.com` |
+| `prod` | `https://stat.example.com` |
 
-如果接口不可用或返回空域名，播放器会跳过埋点上报。当前 backend 不提供本地 `/api/stat/*` 兜底接口。
+当前 backend 不提供本地 `/api/stat/*` 兜底接口。
 
 ### `GET /api/play/txUrl`
 
@@ -255,172 +255,43 @@ GET /api/play/txUrl?stream=demo1-fwh_standard_hevc
 
 当前 `HEVC_BACKOFF_MS = 300000`。HEVC 非网络错误会回退到 H.264 standard，并在 5 分钟内避开 HEVC；网络疑似异常则按普通降级处理，不永久禁用 HEVC。
 
-## ABR 阈值
+## Tencent WebRTC 自适应画质
 
-> 完整算法（状态机、探针实现、确认次数、时序、已知边界）见
-> [`doc/tencent-abr-algorithm.md`](../doc/tencent-abr-algorithm.md)。本节只列关键参数。
+自动档位复用当前连接的接收统计，按实际播放质量升降档。连续约 3 秒媒体质量不佳时降一档。连续健康 25 秒后试升到下一个独立流源，待新连接稳定后用约 15 秒媒体样本验证。失败回原档，后续试升依次等待 90 秒、3 分钟和 10 分钟。播放开始后超过 5 秒的重度卡顿仍走紧急降档。
 
-当前 `abrplayer/js/v3/abrplayer.js` 的关键配置（tencent 线路）：
+TCP 重点看帧是否积压以及缓冲延迟和 RTT。UDP 也用 RTP 丢包率辅助判断。分档保留现有 ICE 策略，720p 及以上用 TCP，360p 和纯音频用 UDP。完整参数和测试方式见 [Tencent ABR 算法](../doc/tencent-abr-algorithm.md)。
 
-```javascript
-const CONFIG = {
-  SCRIPT_VERSION: 'v1.5.13',
-  ABR_SWITCH_COOLDOWN_MS: 50000,
-  MONITOR_INTERVAL_MS: 2000,
-  UPGRADE_PROBE_INTERVAL_MS: 12000,
-  AUDIO_ONLY_RECONNECT_DELAY_MS: 8000,
-  AUDIO_ONLY_RECONNECT_MAX_ATTEMPTS: 2,
-  UPGRADE_CONFIRM_COUNT: 1,
-  PROBE_SUDDEN_DROP_RATIO: 0.4,
-  AUDIO_ONLY_UPGRADE_CONFIRM_COUNT: 2,
-  AUDIO_ONLY_UPGRADE_MIN_DWELL_MS: 15000,
-  DOWNGRADE_CONFIRM_COUNT: 3,
-  SEVERE_DOWNGRADE_CONFIRM_COUNT: 1,
-  UPGRADE_PROBATION_MS: 15000,
-  UPGRADE_FAILURE_BACKOFF_MS: [90000, 180000, 600000],
-  UPGRADE_FAILURE_RESET_MS: 60000,
-  SWITCH_START_TIMEOUT_MS: 15000,
-  SWITCH_PLAY_RETRY_GRACE_MS: 10000,
-  SWITCH_PROBE_QUIET_MS: 8000,
-  HEVC_BACKOFF_MS: 300000,
-  NETWORK_ERROR_GRACE_MS: 60000,
-  BITRATE_DOWN_FACTOR: 0.6,
-  STALL_THRESHOLD_MS: 5000,
-  MEDIA_STALL_STATS_FRESH_MS: 10000,
-  BATTERY_LOW_LEVEL: 0.2,
-  LOW_POWER_MAX_QUALITY: 'standard',
-  PAGE_SUSPEND_GAP_MS: 6000,
-  RESUME_MIN_HIDDEN_MS: 3000,
-  RESUME_CHECK_DELAY_MS: 1500,
-  RESUME_MEDIA_GRACE_MS: 4000,
-  RESUME_STALL_GRACE_MS: 8000,
-  RESUME_REBUILD_COOLDOWN_MS: 15000,
-  USER_PAUSE_INPUT_WINDOW_MS: 5000,
-  LOG_WEBRTC_EVENTS: false
-};
-```
+## CDN 自动选线
 
-```javascript
-const UPGRADE_THRESHOLDS_KBPS = {
-  bottom: 1000,
-  economic: 1200,
-  standard: 2500,
-  high: 3500
-};
-
-const DOWNGRADE_THRESHOLDS_KBPS = {
-  bottom: 100,
-  economic: 250,
-  standard: 500,
-  high: 1200,
-  original: 2500
-};
-```
-
-升级确认次数为 1；从 audio-only 升回视频更保守：至少停留 15 s，且需要 2 个
-连续好样本。升档失败（升档切流连续两个观察窗未起播、致命错误、观察期内回滚）后暂停自动
-升档 90 s / 180 s / 600 s（按连续失败次数递增）；视频档或 audio-only 稳定播放
-60 s 后清零，避免 3G 阶段的失败在切到 4G 后继续禁升。
-
-普通 audio → 360p 的门槛是 1000 kbps。之前 Slow 4G（真实约 1.2 Mbps）读出来只有
-785 kbps，是**探针测量偏低**：`utils.js` 的 `probeBandwidth()` 从 `fetch` 发起前
-开始计时，把 DNS/TCP/TLS/TTFB 都算进了分母。v1.0.24 改为只统计后半段传输
-（120 KB 中的后 60 KB），不再计入建连/RTT 和慢启动，读数更接近真实吞吐；
-门槛表本身没有改。
-
-切网/换基站时第一个探针常常突然塌陷（例如 3313 → 787）。这类样本不计入降档确认
-（`PROBE_SUDDEN_DROP_RATIO = 0.4`，低于上一样本 40% 视为瞬态），下一个仍在低水平
-的样本才从 x1 开始计数。否则单个坏样本就能让 1080p 直接掉到 360p。
-
-降级落点固定且**一降到底**（v1.0.34）：1440p / 1080p / 720p 都直接落到 360p
-（视频档不直接跳 audio）；360p → audio 再降一档。探针只决定“要不要降”，不决定
-降到哪一档。1440p/1080p → 360p 跨 2–3 档，按 `SEVERE_DOWNGRADE_CONFIRM_COUNT = 1`
-执行；720p → 360p、360p → audio 跨 1 档，需要 `DOWNGRADE_CONFIRM_COUNT = 3`
-个连续样本。auto 模式下，超过 5 秒的重度卡顿也按同样的档位顺序降级。
-
-致命播放错误也复用同一套固定落点（v1.0.25）：15 s 观察期内回到升级前的档位，
-否则按 1440p/1080p/720p→360p 下降，只有 360p 才会落到 audio-only，
-不会再从 1080p/1440p 直接跳到 audio。
-
-切流超时（v1.0.27）：ABR 自己的切流若 15 s 内没有收到 `playing`，看门狗先判断是否
-还有进展——仍有元数据/缓冲/媒体数据时延长一个观察窗（慢连接不换档）；完全无进展
-时先按同一档位重新建连（等同手动切档）。连接已出媒体但没起播时先补一次 `play()`
-再等 10 s。连续两个窗口都没起播时，只有升档会回滚到升级前的档位；降级/回退若这两个
-窗口内一帧媒体都没有，则直接落到 360p（见下段），已出媒体只是没起播时仍停掉看门狗、
-把结果交给播放器自己的错误/结果计时器。audio 切流超时则转为 8 s 重连（最多 2 次）。
-
-切流两窗都没有媒体（v1.0.32）：降级/回退如果连续两个观察窗内 `webrtcstats` 一帧视频
-都没报过（`playerHasMedia()` 为假），说明这一档在当前链路根本拉不到数据，看门狗按卡顿
-落点**直接降到 360p**（`performDowngrade(..., { emergency: true })`，不受 50 s 冷却
-限制），日志为 `[ABR] Switch to X never delivered media within N ms; dropping to Y.`，
-而不是留一个冻住的画面等 main.js 的 30 s 播放结果超时和 `-2004`。如果连接已经在出媒体、
-只是没起播（暂停/解码/元素状态问题），换档帮不上忙，仍按上面的方式停手。
-
-切流静默窗（v1.0.27）：切流开始、切流起播、播放器报错都会把
-`ABRState.probeQuietUntil` 设为 `now + SWITCH_PROBE_QUIET_MS`（8 s），窗口内
-`maybeProbeAndUpgrade()` 直接返回，不发起任何带宽探针；50 s 冷却的判断也提前到
-探针之前。切流不再清零 `probedBandwidthKbps`，切流后的第一个样本仍与切流前的值
-比较，`PROBE_SUDDEN_DROP_RATIO` 的瞬态保护继续生效。
-
-ABR 切流与手动选档同路径（v1.0.28）：`safeSwitchToStream()` 先打印并执行
-`[Init] Checking capabilities...`（`initStatApiConfig()` / `detectHevcCapability()`，
-启动后已缓存、立即返回），再解析档位地址，再 `attachPlayer()`，日志与调用顺序都和
-手动选档一致。`attachPlayer()` 每次都会递增 `playerGeneration`；异步切流在解析地址
-前后各校验一次，若期间已有更新的播放器（手动选档、换台、或更新的 ABR 切流）被挂上，
-就放弃本次切流，避免旧切流把新播放器覆盖掉。
-
-切换后的首个错误（v1.0.29）：ABR 切流刚落地、新档还没出过画就收到致命错误时，先按手动
-方式用**同一档位**重试一次（`error_retry`），不记升档失败、不降档；每档只保留一次这样
-的重试，`playing` 成功后清零，下次再遇到还能再用。这条错误路径不再调用
-`cleanupPlayerDom()`，旧连接统一由 `attachPlayer() → destroyPlayer()` 按「解绑事件 →
-dispose provider → 清 DOM」拆除。
-只有重试仍失败（或该档已经出过画、属于真实劣化）才走 `markUpgradeFailure` + 固定落点
-降档；升级途中未出画的失败仍走观察期回滚。
-
-SDK 重连预算与 `-2004`（v1.0.30）：`-2004` 是 TXLivePlayer 的 `PLAY_ERR_SERVER_DISCONNECT`
-（连接断开），只有在它自己的 `connectRetryCount` 次重连（间隔 `connectRetryDelay`，每次
-`connectTimeout`）全部耗尽后才会上报；地址/签名问题走 `-2002`/`-2003`，`-2001` 是浏览器
-不支持。`webrtcConfig` 因此保留 SDK 的重试预算（`connectTimeout 5 s`、`connectRetryDelay 1 s`、
-`connectRetryCount 3`），不再压到 1 次——旧值在链路刚恢复时约 11 s 就放弃，而同一时刻手动
-重选档位 2 s 就能连上。同时看门狗把播放器正在上报的 WebRTC 生命周期事件（`debug` 里的
-`1001`–`1008`，如 `1005` 表示 SDK 正在自行重连）也当作进展：一整窗内还有这类事件时只延长
-观察窗，不重建播放器，避免把 SDK 的重连循环清零。
-
-日志量（v1.0.33）：`1001`–`1008` 的逐条 `[WebRTC] event=...` 日志默认关闭
-（`CONFIG.LOG_WEBRTC_EVENTS = false`）。弱网下 SDK 每个连接/重试周期都会发这些事件，
-一秒一行，日志量过大；事件本身仍然记录在播放器实例上（`__abrLastConnectEventAt` /
-`__abrLastConnectCode`），看门狗继续把它们算作进展，只在延长观察窗的 `[ABR]` 行里带上
-最后一次事件码（`(last WebRTC event 1005)`）。排查连接问题时把开关改为 `true` 即可恢复。
-
-重度卡顿（v1.5.11）：腾讯线路 auto 模式起播后，缓冲或视频接收停滞超过 5 秒时，
-跳过 50 秒切档冷却，直接降到 `economic`（360p）并继续视频播放。已在 360p 时再次发生重度卡顿，进入纯音频。
-视频计数判断要求页面可见、播放器未暂停，且近期仍收到统计。升级观察期内出现卡顿仍计入升档退避。
-
-手动起播时，`startLevelStream()` 输出经过脱敏的 `[Init] target URL: ...`，保留 host、path 和 `txTime`。
-
-起播档位：auto 模式优先按上次 ABR 实际播放的档位起播（保存在 30 天有效的
-`phil_abr_restart_quality` cookie，只记录 `economic` / `standard` / `high`）。
-最高的 1440p 和最低的 audio-only 不作为起播档位；没有保存值或对应档位不可用时
-回到 720p。这个 cookie 只由 ABR 自己的切换写入，手动档位不会影响它。
+省略 `cdn` 或指定 `cdn=auto` 时，默认从 Tencent 起播。浏览器已有 8 小时内记录的
+成功线路时，先尝试该线路。起播失败会立即尝试另一条线路，两条都失败时向宿主回传
+`onError`，并在 90 秒后从 Tencent 重新尝试。实际播放成功后更新优先线路。
 
 ## ppcdn 线路 ABR
 
+腾讯和 PPCDN 的 WebRTC 音视频接收端默认缓冲目标都是 200 ms。含音轨的流通过同一个视频元素交给浏览器原生音画同步，软件 30 FPS 呈现只用于纯视频流。
+浏览器支持时优先设置 `jitterBufferTarget`，也兼容 `playoutDelayHint`。腾讯主播放器和 PPCDN 可用 `bufferMs` URL 参数覆盖默认值（50–1000 ms）。
+
+测试腾讯音画同步问题时，可加 `tencentVideoOnly=1` 做纯视频对照。该参数关闭音轨接收，并保持原生视频呈现，便于和普通音视频播放比较。固定同一档位和缓冲目标，分开运行两轮测试。
+
+腾讯 WebRTC 的 Original(1440p)、High(1080p) 和 Standard(720p) 档使用 TCP ICE，Economic(360p) 和纯音频档使用 UDP ICE。自动和手动切档、重连都会按当前档位筛选 ICE 候选。手动路径未指定档位且无法识别时按 Standard 处理。
+
+PPCDN 沿用同一套档位规则：手动锁定 720p 及以上（以及显式 `iceTransport=tcp`）时直连 TCP，360p 及音频使用 UDP；自动档在起播时保留 SDK 自己的 UDP/TCP RTT 竞速。ABR 自动升到并稳定在 720p 及以上后，会把当前 WHEP 会话一次性切换到 TCP。低帧率卡顿计数、缓冲重叠去重和 `[Lag]`/`[PP-Decode]` 日志与腾讯线路一致，由 SDK 内部统计并通过 `onPlaybackLag` 上报。
+
+日常日志仅保留起播摘要、切换结果和异常等关键事件。排查时可在播放器 URL 上加 `debug=verbose`，查看 PPCDN 起播分步计时、逐秒 `[PP-ABR]` 采样以及 Tencent 的编解码诊断。
+
 `cdn=ppcdn` 时换层完全由 `abrplayer/js/ppcdn/pplayer-sdk.js` 内部的客户端 ABR
-完成（v1.0.45 同步自本地 pplayer 工作区，打包在 SDK 里的 `abr-engine.mjs`），页面不再
+完成，页面不再
 叠加第二套 ABR 算法（原来的 `js/ppcdn/ppcdn-abr.js` 已删除）：
 
 - 判定信号全部来自 WebRTC 接收统计，不再下载测速资源：媒体 RTT（相对本会话基线
   的 1.3 倍内算稳定、超过 2 倍且高出 120 ms 算拥塞）、丢包率（≥1% 算坏、≥5% 算
   严重、≤0.3% 才算健康）、解码 FPS（低于源 FPS 的 75%）、到达 FPS（TCP 排队时
   帧到达变慢）以及接收端容量估计 `availableIncomingBitrate`；
-- 坏样本连续 3 个才降档（`BAD_MEDIA_CONFIRMATIONS`），好样本连续 5 个才考虑升档；
-  升档用 Stat 面板显示的最近 5 秒解码帧数加权平均 FPS，与最近约 5 秒收到的视频帧数平均帧率比较；
-  解码帧率不低于源帧率减 2 FPS 即算足帧，不因单秒接收或解码计数波动清空连续好样本。
-  单次即时解码计数偏低不会清空升档健康样本；连续 3 次低帧仍可降档，停帧检测也继续使用即时计数；
-  单次轻微丢包或 RTT 波动则重置连续好样本计数，同时保留稳定观察窗口；
-- 降档一次跨两档（`stepDownTarget`）：1440p → 720p、1080p → 360p，更低的档位
-  夹到最低视频档；按常规 ABR 降至最低档后仍不健康时进入 audio-only（`audio_only`）。切换后
-  有 5 s settle 期，目标层还没渲染出来时按 `switch_rendering` 处理、不计坏样本；
+- 短时解码帧率下降会打断升档健康计数。Stat 面板的 5 秒平均解码帧率连续 5 秒低于源帧率的 80% 时降一档。
+  源帧率优先取标称值，缺失时使用接收帧率均值。最低视频档只有在平均解码帧率连续 10 秒低于源帧率的 50% 时，才因低帧率退到纯音频。
+- 严重拥塞或解码停帧连续 3 个坏样本仍走快速恢复，可跨两档或从最低视频档退到纯音频。切换后
+  有 5 s 稳定期，目标层尚未渲染时按 `switch_rendering` 处理，不计坏样本。
 - 停在 audio-only 后，要 15 s 连续健康的音频、稳定 RTT 且容量够最低视频档才试着
   回视频；失败回滚到 audio 并进入升档退避（90 s 起，最长 8 min）；
 - 低电量（Battery Status API 可用时，电量 ≤20% 且未充电）把最高档限制在 720p：
@@ -437,8 +308,8 @@ SDK 重连预算与 `-2004`（v1.0.30）：`-2004` 是 TXLivePlayer 的 `PLAY_ER
 - 忽略边缘端下发的 `ABR_RECOMMEND`（服务端 ABR 循环已停用），档位只由播放端决定；
 - 起播采用服务端 `TRACKS_INFO` 的 active 轨道；没有 active 时按画面实际分辨率
   匹配，两者都没有才退回最高档；
-- 换层确认后把接收端的 `jitterBufferTarget`/`playoutDelayHint` 临时压到 0
-  （3 秒后恢复原缓冲，`forceLayerRender`），避免新档位的关键帧排在旧档位的
+- 换层确认后把视频接收端的 `jitterBufferTarget`/`playoutDelayHint` 临时压到 0
+  （新档位出画后恢复，最多 30 秒，`forceLayerRender`），避免新档位的关键帧排在旧档位的
   迟到帧后面；`Resolution Changed` 日志会附带“距换层多少 ms”，目标层真正出帧时
   `notifyLayerRendered()` 会重置 settle 与观察窗；
 - WHEP/控制通道重连时（`beginSession`）丢弃上一会话的当前档位和待切换状态，
@@ -448,11 +319,15 @@ SDK 重连预算与 `-2004`（v1.0.30）：`-2004` 是 TXLivePlayer 的 `PLAY_ER
 
 ICE 传输：
 
-- UDP 优先；建连时 UDP RTT > 300 ms 且链路还有余量（`availableIncomingBitrate`
-  ≥ 2.5 Mbps）才改用 TCP，最多切 2 次，避免来回切换；
+- 已有缓存时优先复用传输方式。未缓存的平台边缘并行探测 UDP 和 TCP，最长 2.5 秒。
+  UDP 可先起播，首帧前若 TCP 的 ICE RTT 至少低 100 ms 且低 30%，或 UDP 无法连接，
+  则可改用 TCP，关闭未采用的 WHEP 会话；
 - 会话中媒体 RTT 连续 2 个 1 Hz 样本 > 2 s 时，用边缘的 TCP 监听重新协商同一个
   WHEP 会话；
-- 最近一次成功的传输方式记住 30 分钟，下次优先复用。
+- 自动模式下，多档视频在前台连续播放最低视频档满 120 秒，且实际选中的 ICE 候选对使用 UDP 时，
+  若边缘提供 TCP 候选，则尝试用 TCP 重新协商。每个 WHEP reader 最多触发一次这条策略；
+- 传输方式按边缘节点的 origin 缓存 30 分钟，可跨流和编码复用。连接失败或缓存线路
+  RTT 偏高时重新探测。
 
 页面只保留与 ABR 算法无关的交互：
 
@@ -490,7 +365,7 @@ ppcdn 的控制通道（`/ws/control?session_id=...`）和 WHEP 会话绑定在�
 `attachPlayer()` 时调用（幂等），处理两类低功耗信号：
 
 - **能读到电量时**（Chrome / Edge / Android）：电量 ≤20% 且未充电进入低电量模式。
-  该上限**只对 ABR（auto）模式生效**：不主动测速、自动升档与按上次档位起播都
+  该上限**只对 ABR（auto）模式生效**：暂停自动升档，按上次档位起播时
   封顶 720p；如果当前 ABR 档位高于 720p，会以 `[ABR] LOW POWER CAP` 立即切到
   720p，避免继续耗电。手动选档是观众选择，不受电量影响（手动选 1080p/1440p
   不会被降档），也不会被封顶。
@@ -502,22 +377,21 @@ ppcdn 的控制通道（`/ws/control?session_id=...`）和 WHEP 会话绑定在�
 
 iOS Safari 没有 Battery Status API，读不到系统「低电量模式」；iPhone 上低电量
 模式主要通过更快锁屏导致页面挂起，因此由上面的挂起恢复路径兜底。日志以
-`[Power]` 开头，详见 [`doc/tencent-abr-algorithm.md`](../doc/tencent-abr-algorithm.md) §8.6。
-
-## 带宽探测
-
-主动测速只下载同源静态资源，不依赖视频编码能力：
-
-```text
-NIOES8001.jpeg
-```
-
-当前实现最多读取 120 KB，最多等待 5 秒，返回单位为 kbps。吞吐只统计后半段
-（收到 60 KB 之后），不计入建连/RTT 和 TCP 慢启动。测速不可用或结果为 0 时保持
-当前流并记录网络异常日志，不强制切到 audio。
+`[Power]` 开头，详见 [`doc/tencent-abr-algorithm.md`](../doc/tencent-abr-algorithm.md) 的「低电量与后台恢复」。
 
 ## 播放与切流
 
+Auto Play 和 Manual Play 的 **Protocol** 默认选择 `WebRTC`，也可以通过页面下拉框或 URL 参数选择
+`HTTP-FLV`（`?protocol=http-flv`）或 `HLS`（`?protocol=hls`）。HTTP-FLV 使用 mpegts.js。
+HLS 在 Safari 优先使用原生播放，其他支持 Media Source 的浏览器优先用 hls.js。跨域播放时，流源需要允许页面读取播放资源。
+
+- 腾讯线路通过 `/api/play/txUrl` 获取签名后的 `httpFlv`。HTTP-FLV 的 `auto` 使用 standard 档，
+  也可以手动选档。
+- 腾讯 HLS 使用同一接口的 `hls` 字段。Auto Play 选择 `auto` 时，按 `原始流名_httpflvabr` 签名获取
+  自适应码率主播放列表。播放域名需绑定 `httpflvabr` 模板。固定档位使用各自的 HLS 地址。
+- PPCDN 线路使用 `/v1/play/link` 或 `/v1/play/requests` 返回的 `edgeStreamUrl`，在裸流路径后拼接
+  `/h264.flv` 或 `/h264.m3u8`，并保留原有的 `txTime`、`txSecret` 和其他查询参数。
+- Manual Play 的 Stream 输入也接受完整的 HTTP-FLV 或 HLS 地址。
 播放器使用腾讯云 `TCPlayer`。WebRTC 切流为 hard switch：
 
 1. 切换前调用 `freezeLastFrame()` 把最后一帧绘制到 canvas。
@@ -535,6 +409,14 @@ auto 模式的**第一次起播也按一次切流处理**：`startSiteAbr()` 以
 
 embed 的播放结果在超时（20 s）后不会永久锁死：如果播放器随后重连成功，
 `onSuccess` 仍会补发并带 `recovered: true`，父页面据此撤掉错误遮罩。
+
+iOS Safari 的自动播放拦截由 TCPlayer 的 `blocked` 事件上报：WebRTC 在 `-2003`
+且视频轨已激活（有媒体但 `<video>` 仍暂停）时触发，非 WebRTC 在 `play()` 被拒时
+触发。播放器监听该事件，走 `onAutoplayBlocked` 加 `onSuccess`（带
+`autoplayBlocked: true`、`playbackStarted: false`），父页面据此进入游戏；如果拦截
+在 20 s 超时之后才被识别，成功事件仍会补发并带 `recovered: true`。首播 15 s 看门狗
+在「有媒体但元素仍为 paused」时也按同样方式上报，避免 SDK 未抛 `blocked` 时父页面
+遮罩一直不撤。
 
 播放器进入 audio-only 时：
 
@@ -576,13 +458,31 @@ localStorage key: abrplayer:fallbackSnapshot
 
 ## StatAPI 上报
 
-播放器通过 `GET /api/settings/app-env` 获取 StatAPI base URL，然后拼接：
+播放器根据 URL 中的 `env` 选择 StatAPI base URL，支持 `test`、`uat`、
+`staging`（也接受 `stag`）和 `prod`。URL 省略 `env` 或传空值时使用 `prod`。
+播放器在 base URL 后拼接以下路径：
 
 ```text
 {statapiBaseUrl}/api/stat/play/start
 {statapiBaseUrl}/api/stat/play/end
 {statapiBaseUrl}/api/stat/lag
 ```
+
+游戏宿主首次创建 iframe 时，通过 URL 传入 `gameId`、`gameUserId`（`customerId`）
+和 `gameUserName`（`userName`）。StatAPI 的 `gameTypeId` 来自 `gameId`，省略
+`gameId` 或传空值时，埋点请求省略 `gameTypeId`。宿主可通过 `abrplayer:set` 消息更新字符串
+`gameRound`，也可以发送空字符串清除期号。仅更新期号会保留当前播放。
+
+腾讯和 PPCDN 线路的起播、播放时长和卡顿均由 AbrPlayer 上报到 StatAPI。请求体携带
+`"reporter": "abrplayer.js"`。每条请求使用事件发生时的期号，无期号时发送
+`gameRound: ""`。直接打开播放器联调时也可以在 URL 中传入 `gameUserId`。
+没有用户 ID 时，使用固定匿名 ID `"000000"` 继续上报。
+
+腾讯线路的 `play/end` 在播放期间约每 6 秒上报一次时长，暂停、播放结束、停止或切流时上报剩余
+时长。PPCDN 线路在成功起播时上报 `play/start`，在会话结束时通过 `play/end` 上报会话时长。
+播放停顿达到 2000 ms 时，在恢复播放或执行重度卡顿处理前发送一次 `lag`，并打印 `[Lag] Playback stalled` 日志。
+每个上报接口首次收到成功响应时，
+控制台会记录接口路径和 HTTP 状态码。
 
 播放签名接口不走 StatAPI 域名，固定请求同源：
 
@@ -608,6 +508,6 @@ audio 统计会输出：
 
 - 切流仍是断开旧 WebRTC、重新连接新 WebRTC 的 hard switch。
 - ABR 决策完全在浏览器侧完成，服务端不做播放端 ABR。
-- 同源静态资源测速不能完整代表真实 WebRTC 链路。
+- 浏览器可提供的 WebRTC 指标因版本而异。缺少连续媒体样本时，自动档无法确认试升。
 - `bottom` 是播放器逻辑档位。纯音频复用视频档提供的音轨。
 - iOS Safari 没有 Battery Status API，读不到系统低电量模式；只能通过页面挂起/恢复间接处理。

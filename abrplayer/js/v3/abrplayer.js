@@ -1,37 +1,27 @@
 const CONFIG = {
-  DEBUG: true,
-  SCRIPT_VERSION: 'v1.5.14',
-  ABR_SWITCH_COOLDOWN_MS: 50000,
+  DEBUG: new URLSearchParams(window.location?.search).getAll('debug').includes('verbose'),
+  SCRIPT_VERSION: 'v1.5.30',
   MONITOR_INTERVAL_MS: 2000,
-  UPGRADE_PROBE_INTERVAL_MS: 12000,
-  BANDWIDTH_LOG_INTERVAL_MS: 60000,
-  ABR_PROBE_LOG_INTERVAL_MS: 60000,
+  ABR_LOG_INTERVAL_MS: 60000,
+  MEDIA_SAMPLE_MAX_MS: 3000,
+  MEDIA_SETTLE_MS: 4000,
+  MEDIA_DOWNGRADE_MS: 3000,
+  MEDIA_UPGRADE_HEALTHY_MS: 25000,
+  MEDIA_DELAY_BASELINE_MS: 5000,
+  UPGRADE_PROBATION_MS: 15000,
+  UPGRADE_PROBATION_HEALTHY_MS: 12000,
+  UPGRADE_PROBATION_LIMIT_MS: 20000,
+  UPGRADE_STATS_TIMEOUT_MS: 30000,
   AUDIO_DEBUG_LOG_INTERVAL_MS: 60000,
   LOG_NORMAL_AUDIO_STATS: false,
   // The SDK emits 1001-1008 for every connect/retry attempt; on a weak link
   // that is a line every second. They are still recorded on the player (the
   // switch watchdog counts them as progress) and only this log is muted.
   LOG_WEBRTC_EVENTS: false,
-  ZERO_BANDWIDTH_PROBE_INTERVAL_MS: 60000,
   AUDIO_ONLY_RECONNECT_DELAY_MS: 8000,
   AUDIO_ONLY_RECONNECT_MAX_ATTEMPTS: 2,
-  UPGRADE_CONFIRM_COUNT: 1,
-  // A single probe that collapses versus the previous one is normally the
-  // handover/first-second of a network change, not a new steady state. Such a
-  // sample is not counted toward a downgrade until the next probe confirms it.
-  PROBE_SUDDEN_DROP_RATIO: 0.4,
-  // Audio-only is the last rung, so leaving it is deliberately slow: stay for a
-  // while, then require more than one good probe. Otherwise a single optimistic
-  // probe flips audio -> 360p -> -2004 -> audio in a loop.
-  AUDIO_ONLY_UPGRADE_CONFIRM_COUNT: 2,
-  AUDIO_ONLY_UPGRADE_MIN_DWELL_MS: 15000,
-  DOWNGRADE_CONFIRM_COUNT: 3,
-  SEVERE_DOWNGRADE_CONFIRM_COUNT: 1,
-  UPGRADE_PROBATION_MS: 15000,
   // A failed upgrade is retried with an increasing wait: 90 s, 3 min, 10 min.
   UPGRADE_FAILURE_BACKOFF_MS: [90000, 180000, 600000],
-  // A video rung that stays up this long clears the failure counter.
-  UPGRADE_FAILURE_RESET_MS: 60000,
   // A switch that has not painted in this long is treated as stalled. The first
   // stall reconnects the SAME rung (what a manual switch does); only a second
   // stall is allowed to step down. Stepping down on the first stall used to
@@ -42,15 +32,8 @@ const CONFIG = {
   // autoplay, stalled decoder). Resume it and wait this long before blaming the
   // rung.
   SWITCH_PLAY_RETRY_GRACE_MS: 10000,
-  // A switch gets an undisturbed start, the way a manual quality pick does: the
-  // bandwidth probe is an HTTP burst on the same link the new WebRTC connection
-  // is handshaking on, and a freshly joined 720p subscriber is the most fragile
-  // thing on that link. No ABR sampling at all for this long after a switch
-  // begins, and again after it starts painting.
-  SWITCH_PROBE_QUIET_MS: 8000,
   HEVC_BACKOFF_MS: 300000,
   NETWORK_ERROR_GRACE_MS: 60000,
-  BITRATE_DOWN_FACTOR: 0.6,
   STALL_THRESHOLD_MS: 5000,
   // The SDK reports 1009/1010 only while it can compute a frame rate; with an
   // empty upstream it usually just stops delivering data and the element keeps
@@ -65,8 +48,7 @@ const CONFIG = {
   // that is suspended and resumed is the observable low-power signal.
   BATTERY_LOW_LEVEL: 0.2,
   // Auto upgrades stop at 720p while the device reports a low, discharging
-  // battery: 1080p/1440p decode is the expensive part of playback, and the
-  // bandwidth probe is a 120 KB burst the ABR does not need while saving power.
+  // battery: 1080p/1440p decode is the expensive part of playback.
   LOW_POWER_MAX_QUALITY: 'standard',
   // A missing visibility event is caught by the monitor loop, but the interval
   // itself is throttled too, so the gap has to be wider than a couple of ticks.
@@ -82,37 +64,12 @@ const CONFIG = {
   // A pause is only the viewer's when it follows a real input gesture; a
   // programmatic/autoplay/suspension pause must still be resumed on return.
   USER_PAUSE_INPUT_WINDOW_MS: 5000,
-  // Bandwidth probing downloads static same-origin assets only. It is not tied
-  // to H.264/HEVC codec choice; codec handling is done by playback errors.
-  BANDWIDTH_TEST_URLS: [
-    'NIOES8001.jpeg'
-  ],
   DEFAULT_FALLBACK_STREAM: 'demo1-fwh_audio'
-};
-
-// Thresholds are keyed by the rung currently playing: `bottom` is the bandwidth
-// required to leave audio-only, `economic` the bandwidth required to leave
-// 360p, and so on. Each is a margin above the rung's nominal bitrate (see
-// STREAM_PROFILE_TEMPLATE) and well above that rung's downgrade threshold, so a
-// link that just dropped cannot immediately climb back.
-const UPGRADE_THRESHOLDS_KBPS = {
-  bottom: 1000,
-  economic: 1200,
-  standard: 2500,
-  high: 3500
-};
-
-const DOWNGRADE_THRESHOLDS_KBPS = {
-  bottom: 100,
-  economic: 250,
-  standard: 500,
-  high: 1200,
-  original: 2500
 };
 
 const QUALITY_ORDER = ['bottom', 'economic', 'standard', 'high', 'original'];
 
-// Every judged downgrade (bandwidth probe, player error, heavy lag) lands here:
+// Emergency video downgrades land here:
 // 360p, the rung a viewer would pick to get the picture back. 360p itself still
 // steps down to audio-only; a video rung never jumps straight to audio.
 const SAFE_DOWNGRADE_QUALITY = 'economic';
@@ -190,7 +147,8 @@ let tcplayer = null;
 let autoSelectActive = false;
 let currentWebrtcUrl = null;
 let monitorTimer = null;
-let playTimer = null;
+const PLAY_DURATION_REPORT_MS = 6000;
+let playDurationReport = null;
 let startPlayTime = 0;
 let startPlayTimeLast = -1;
 let playerMuted = getCookie('phil_player_muted') === '1';
@@ -219,34 +177,16 @@ let resumeVerifyTimer = null;
 
 const ABRState = {
   currentStream: null,
-  lastSwitchTime: 0,
-  currentReceiveKbps: 0,
-  probedBandwidthKbps: 0,
-  inCooldown: false,
   isSwitching: false,
-  consecutiveLowCount: 0,
-  consecutiveProbeLowCount: 0,
-  consecutiveProbeLowTarget: null,
-  consecutiveHighCount: 0,
-  lastProbeTime: 0,
-  // A switch must not be measured while it is still settling; see
-  // SWITCH_PROBE_QUIET_MS.
-  probeQuietUntil: 0,
-  lastProbeQuietLogTime: 0,
-  lastBandwidthLogTime: 0,
-  lastAbrProbeLogTime: 0,
+  lastAbrLogTime: 0,
   lastNetworkIssueLogTime: 0,
   lastNetworkIssueTime: 0,
-  zeroBandwidthBackoffUntil: 0,
-  probeInFlight: false,
   lastStallTime: 0,
   lastErrorTime: 0,
   lastErrorCode: null,
-  lastUpgradeTime: 0,
   lastUpgradeFromStream: null,
   upgradeBackoffUntil: 0,
   upgradeFailureCount: 0,
-  audioOnlySince: 0,
   lastSwitchType: null,
   // Stall bookkeeping for the switch that is currently in flight: the first
   // stall on a rung may reconnect it once, the second leaves it to the player
@@ -290,6 +230,17 @@ function getQualityKey(profileOrKey) {
     return key === 'standard_hevc' ? 'standard' : key;
 }
 
+// Fallback for a source that is not one of the configured ladder names (a
+// manual URL): the stream suffix still names the rung.
+function getStreamNameQualityKey(streamName) {
+    const name = String(streamName || '');
+    if (/_audio$/i.test(name)) return 'bottom';
+    if (/_economic$/i.test(name)) return 'economic';
+    if (/_standard(?:_hevc)?$/i.test(name)) return 'standard';
+    if (/_high$/i.test(name)) return 'high';
+    return '';
+}
+
 function getQualityRank(profileOrKey) {
     return QUALITY_ORDER.indexOf(getQualityKey(profileOrKey));
 }
@@ -330,18 +281,16 @@ function getPreviousQualityStreamName(profileOrIndex) {
     const profile = typeof profileOrIndex === 'number' ? STREAM_LADDER[profileOrIndex] : profileOrIndex;
     const rank = getQualityRank(profile);
     for (let i = rank - 1; i >= 0; i--) {
-        const stream = getPreferredStreamForQuality(QUALITY_ORDER[i]);
-        if (stream) return stream;
+        const quality = QUALITY_ORDER[i];
+        const stream = getPreferredStreamForQuality(quality);
+        if (stream && (quality === 'bottom' || !isCurrentVideoSource(window.__abrLevelUrls?.[quality]))) return stream;
     }
     return CONFIG.DEFAULT_FALLBACK_STREAM;
 }
 
-// A judged downgrade goes all the way down: 1440p, 1080p and 720p all land on
-// 360p. The probe decides whether to drop, not how far: landing on the safe rung
-// gets the picture back in one switch instead of stalling again on an
-// intermediate rung a moment later. 360p has nothing below it but audio-only, so
-// a video rung never jumps straight to audio. If 360p is missing from the
-// ladder, keep the nearest lower video rung rather than falling to audio.
+// An emergency goes straight to 360p to get the picture back in one switch.
+// From 360p, audio-only is the fallback. If 360p is unavailable, prefer a
+// lower video rung when one exists.
 function getDowngradeTargetStreamName(profileOrIndex) {
     const profile = typeof profileOrIndex === 'number' ? STREAM_LADDER[profileOrIndex] : profileOrIndex;
     const rank = getQualityRank(profile);
@@ -370,12 +319,30 @@ function getStallDowngradeTarget(profileOrIndex) {
     return getDowngradeTargetStreamName(target);
 }
 
+function isCurrentVideoSource(url) {
+    if (!url || !currentWebrtcUrl || isAudioOnlyStream(ABRState.currentStream, currentWebrtcUrl)) return false;
+    try {
+        const candidate = new URL(url);
+        const current = new URL(currentWebrtcUrl);
+        for (const address of [candidate, current]) {
+            address.searchParams.delete('txSecret');
+            address.searchParams.delete('txTime');
+            address.searchParams.sort();
+            address.hash = '';
+        }
+        return candidate.href === current.href;
+    } catch {
+        return url === currentWebrtcUrl;
+    }
+}
+
 function getNextQualityStreamName(profileOrIndex, options = {}) {
     const profile = typeof profileOrIndex === 'number' ? STREAM_LADDER[profileOrIndex] : profileOrIndex;
     const rank = getQualityRank(profile);
     for (let i = rank + 1; i < QUALITY_ORDER.length; i++) {
-        const stream = getPreferredStreamForQuality(QUALITY_ORDER[i], options);
-        if (stream) return stream;
+        const quality = QUALITY_ORDER[i];
+        const stream = getPreferredStreamForQuality(quality, options);
+        if (stream && !isCurrentVideoSource(window.__abrLevelUrls?.[quality])) return stream;
     }
     return null;
 }
@@ -391,7 +358,7 @@ function preferHevcForStandardStream(streamName) {
 function isHevcBackoffActive() {
     const active = Date.now() < ABRState.hevcBackoffUntil;
     if (active) {
-        logAbrProbeProgress(`[ABR] HEVC standard is in backoff until ${new Date(ABRState.hevcBackoffUntil).toISOString()}`);
+        logAbrProgress(`[ABR] HEVC standard is in backoff until ${new Date(ABRState.hevcBackoffUntil).toISOString()}`);
     }
     return active;
 }
@@ -399,7 +366,7 @@ function isHevcBackoffActive() {
 function markNetworkIssue(reason) {
     ABRState.lastNetworkIssueTime = Date.now();
     const now = Date.now();
-    if (now - ABRState.lastNetworkIssueLogTime >= CONFIG.ABR_PROBE_LOG_INTERVAL_MS) {
+    if (now - ABRState.lastNetworkIssueLogTime >= CONFIG.ABR_LOG_INTERVAL_MS) {
         ABRState.lastNetworkIssueLogTime = now;
         console.warn(`[ABR] Network issue suspected: ${reason}`);
     }
@@ -410,7 +377,6 @@ function isNetworkSuspectForHevcFailure() {
     if (typeof navigator !== 'undefined' && navigator.onLine === false) return true;
     if (ABRState.lastNetworkIssueTime && now - ABRState.lastNetworkIssueTime < CONFIG.NETWORK_ERROR_GRACE_MS) return true;
     if (ABRState.lastStallTime && now - ABRState.lastStallTime < CONFIG.NETWORK_ERROR_GRACE_MS) return true;
-    if (ABRState.probedBandwidthKbps > 0 && ABRState.probedBandwidthKbps < UPGRADE_THRESHOLDS_KBPS.standard) return true;
     return false;
 }
 
@@ -463,72 +429,8 @@ function fallbackUnderscoreToLegacy(reason) {
     return true;
 }
 
-function checkCooldown() {
-    const now = Date.now();
-    if (now - ABRState.lastSwitchTime < CONFIG.ABR_SWITCH_COOLDOWN_MS) {
-        return true;
-    }
-    return false;
-}
-
-// A switch must be allowed to settle exactly like a manual quality pick: the
-// ABR keeps its hands off the link while the new player handshakes, otherwise
-// its own probe competes with the connection it is trying to measure.
-function pauseAbrBandwidthProbe(reason, durationMs) {
-    const ms = Math.max(0, Number(durationMs) || CONFIG.SWITCH_PROBE_QUIET_MS);
-    const until = Date.now() + ms;
-    if (until > ABRState.probeQuietUntil) ABRState.probeQuietUntil = until;
-    const now = Date.now();
-    if (now - ABRState.lastProbeQuietLogTime >= CONFIG.ABR_PROBE_LOG_INTERVAL_MS) {
-        ABRState.lastProbeQuietLogTime = now;
-        console.log(`[BW] Bandwidth probe paused for ${Math.round(ms / 1000)}s (${reason}).`);
-    }
-}
-
-function abrProbePaused(now = Date.now()) {
-    return now < ABRState.probeQuietUntil;
-}
-
-function selectBestStreamBelow(kbps) {
-    return selectBestStreamByBitrate(kbps);
-}
-
-function selectBestStreamByBitrate(kbps) {
-    let key = 'original';
-    if (kbps < DOWNGRADE_THRESHOLDS_KBPS.economic) key = 'bottom';
-    else if (kbps < DOWNGRADE_THRESHOLDS_KBPS.standard) key = 'economic';
-    else if (kbps < DOWNGRADE_THRESHOLDS_KBPS.high) key = 'standard';
-    else if (kbps < DOWNGRADE_THRESHOLDS_KBPS.original) key = 'high';
-
-    let rank = QUALITY_ORDER.indexOf(key);
-    while (rank >= 0) {
-        const stream = getPreferredStreamForQuality(QUALITY_ORDER[rank]);
-        if (stream) return stream;
-        rank--;
-    }
-    return CONFIG.DEFAULT_FALLBACK_STREAM;
-}
-
-function selectDowngradeStreamForCurrent(kbps) {
-    const currentIndex = getCurrentStreamIndex();
-    if (currentIndex <= 0) return null;
-
-    const currentProfile = STREAM_LADDER[currentIndex];
-    const threshold = DOWNGRADE_THRESHOLDS_KBPS[getQualityKey(currentProfile)];
-    const shouldDowngrade = threshold && kbps < threshold;
-
-    if (!shouldDowngrade) return null;
-
-    // The probe decides whether to downgrade; the landing is always the safe
-    // rung (1440p/1080p/720p -> 360p, 360p -> audio) regardless of how far the
-    // measured bandwidth sits below the threshold.
-    return getDowngradeTargetStreamName(currentProfile)
-        || getPreviousQualityStreamName(currentProfile);
-}
-
 function shouldRollbackUpgrade() {
-    return ABRState.lastUpgradeFromStream
-        && Date.now() - ABRState.lastUpgradeTime <= CONFIG.UPGRADE_PROBATION_MS;
+    return Boolean(ABRState.lastUpgradeFromStream);
 }
 
 // A rung that just died (player error, failed switch, rollback) is not a place
@@ -547,44 +449,6 @@ function markUpgradeFailure(reason) {
 function resetUpgradeFailureState() {
     ABRState.upgradeFailureCount = 0;
     ABRState.upgradeBackoffUntil = 0;
-}
-
-// A rung that just plays without failing is proof the link recovered. In
-// audio-only there is no video rung to hold, so measure stability from the
-// moment we entered it: failures recorded on 3G must not keep upgrades paused
-// for minutes after the link has already moved to 4G.
-function maybeResetUpgradeFailure(now) {
-    if (ABRState.upgradeFailureCount <= 0) return;
-    const currentProfile = getStreamProfile(ABRState.currentStream);
-    const stableSince = getQualityRank(currentProfile) > 0
-        ? ABRState.lastSwitchTime
-        : ABRState.audioOnlySince;
-    if (!stableSince) return;
-    if (now - stableSince >= CONFIG.UPGRADE_FAILURE_RESET_MS) {
-        resetUpgradeFailureState();
-    }
-}
-
-// Leaving audio-only needs both a dwell time and more than one good probe.
-function audioOnlyUpgradeAllowed(now) {
-    if (!ABRState.audioOnlySince) return true;
-    return now - ABRState.audioOnlySince >= CONFIG.AUDIO_ONLY_UPGRADE_MIN_DWELL_MS;
-}
-
-function clearUpgradeProbeState() {
-    ABRState.consecutiveHighCount = 0;
-    ABRState.consecutiveProbeLowCount = 0;
-    ABRState.consecutiveProbeLowTarget = null;
-    // Keep probedBandwidthKbps: the first sample after a switch is compared
-    // with it by the sudden-drop guard, and the probe is paused across the
-    // switch anyway, so the previous value is still the best baseline.
-}
-
-function resetAbrCounters() {
-    ABRState.consecutiveLowCount = 0;
-    ABRState.consecutiveProbeLowCount = 0;
-    ABRState.consecutiveProbeLowTarget = null;
-    ABRState.consecutiveHighCount = 0;
 }
 
 function isAudioOnlyStream(streamName, source) {
@@ -613,7 +477,7 @@ function describePlaybackStream(width, height) {
         level: level >= 0 ? level : 'unknown',
         codec,
         resolution,
-        source: localAudioOnlySourceStream || ABRState.currentStream || 'unknown'
+        source: localAudioOnlySourceStream || getBareStreamNameFromUrl(currentWebrtcUrl) || ABRState.currentStream || 'unknown'
     };
 }
 
@@ -621,6 +485,11 @@ function setVideoPlaybackVisible(visible) {
     const el = document.getElementById('tx-player');
     if (!el) return;
     el.style.display = visible ? '' : 'none';
+    const presentation = window.WebRtcPresentation;
+    if (!presentation || !tcplayer || tcplayer.__abrTencentVideoOnlyTest) return;
+    const video = el.tagName === 'VIDEO' ? el : el.querySelector('video');
+    if (visible) presentation.attach(video);
+    else if (video) presentation.detach(video);
 }
 
 function setLocalVideoTracksEnabled(enabled) {
@@ -653,8 +522,7 @@ function enterLocalAudioOnlyMode(audioStreamName, reason) {
 
     console.warn(`[ABR] Enter local audio-only mode. Reason: ${reason}. logical=${audioStreamName}, keptSource=${localAudioOnlySourceStream}`);
     ABRState.currentStream = audioStreamName;
-    ABRState.lastSwitchTime = Date.now();
-    clearUpgradeProbeState();
+    resetTencentMediaQuality(tcplayer);
     setCookie('phil_stream_choice', audioStreamName, 1);
     ABRState.isSwitching = false;
     return true;
@@ -883,16 +751,61 @@ function recordVideoProgress(player, video) {
     const prevBytes = Number(player.__abrLastVideoBytes);
     const framesMoved = Number.isFinite(frames) && (!Number.isFinite(prevFrames) || frames > prevFrames);
     const bytesMoved = Number.isFinite(bytes) && (!Number.isFinite(prevBytes) || bytes > prevBytes);
-    if (!framesMoved && !bytesMoved) return;
+    const now = Date.now();
+    if (!framesMoved && !bytesMoved) {
+        if (player.__abrLastVideoAt && canReportTencentStall(player)) {
+            player.__abrVideoStallSince ||= player.__abrLastVideoAt;
+        }
+        return;
+    }
+    if (player.__abrVideoStallSince && !player.__abrBufferingSince) {
+        reportTencentStall(player, now - player.__abrVideoStallSince);
+        player.__abrStallReported = false;
+    }
+    player.__abrVideoStallSince = 0;
     if (Number.isFinite(frames)) player.__abrLastVideoFrames = frames;
     if (Number.isFinite(bytes)) player.__abrLastVideoBytes = bytes;
-    player.__abrLastVideoAt = Date.now();
+    player.__abrLastVideoAt = now;
 }
 
 function mediaStallMs(player) {
     const last = player && Number(player.__abrLastVideoAt);
     if (!last) return 0;
     return Date.now() - last;
+}
+
+function canReportTencentStall(player) {
+    return ABRState.currentStreamHasPlayed && !ABRState.userPaused && !player.__abrAutoplayBlocked &&
+        isPageVisible() && Date.now() >= (ABRState.resumeGraceUntil || 0);
+}
+
+function reportTencentStall(player, duration) {
+    if (duration < PLAYBACK_LAG_REPORT_MS || player.__abrStallReported || !canReportTencentStall(player)) return;
+    player.__abrStallReported = true;
+    if (typeof onTencentPlaybackStall === 'function') onTencentPlaybackStall(player);
+    ApiPostPlayLag(currentWebrtcUrl, duration);
+}
+
+function resetTencentStall(player) {
+    if (!player) return;
+    player.__abrBufferingSince = 0;
+    player.__abrVideoStallSince = 0;
+    player.__abrStallReported = false;
+}
+
+function beginTencentBuffering(player) {
+    if (canReportTencentStall(player)) player.__abrBufferingSince ||= Date.now();
+}
+
+function finishTencentBuffering(player) {
+    if (!player.__abrBufferingSince) return false;
+    const now = Date.now();
+    const duration = now - Math.min(player.__abrBufferingSince, player.__abrVideoStallSince || Infinity);
+    const downgrading = downgradeForHeavyLag(duration, 'buffering');
+    reportTencentStall(player, duration);
+    resetTencentStall(player);
+    player.__abrLastVideoAt = now;
+    return downgrading;
 }
 
 function downgradeForHeavyLag(stalledMs, detail) {
@@ -913,9 +826,8 @@ function downgradeForHeavyLag(stalledMs, detail) {
     console.warn(`[Stall] Heavy lag detected: ${reason} (${ABRState.currentStream})`);
     ABRState.lastStallTime = Date.now();
     markNetworkIssue(`media stall ${stalledMs}ms`);
-    const stalledUrl = currentWebrtcUrl;
-    performDowngrade(`Stall > ${CONFIG.STALL_THRESHOLD_MS}ms (${reason})`, false, 0, target, { emergency: true });
-    if (typeof ApiPostPlayLag === 'function') ApiPostPlayLag(stalledUrl, stalledMs);
+    reportTencentStall(player, stalledMs);
+    performDowngrade(`Stall > ${CONFIG.STALL_THRESHOLD_MS}ms (${reason})`, false, target);
     return ABRState.isSwitching;
 }
 
@@ -968,7 +880,7 @@ function enforceLowPowerQualityCap(reason) {
     const targetStream = getPreferredStreamForQuality(CONFIG.LOW_POWER_MAX_QUALITY);
     if (!targetStream || targetStream === ABRState.currentStream) return false;
     console.warn(`[ABR] LOW POWER CAP: ${ABRState.currentStream} -> ${targetStream} (${reason}).`);
-    performDowngrade(`low power cap (${reason})`, false, 0, targetStream, { emergency: true });
+    performDowngrade(`low power cap (${reason})`, false, targetStream);
     return true;
 }
 
@@ -977,7 +889,7 @@ function setLowPowerMode(active, reason) {
     ABRState.lowPowerMode = active;
     if (active) {
         ABRState.consecutiveHighCount = 0;
-        console.warn(`[Power] Low power mode ON (${reason}); ABR mode pauses the bandwidth probe and caps playback at 720p (manual picks are not capped).`);
+        console.warn(`[Power] Low power mode ON (${reason}); ABR mode pauses upgrades and caps playback at 720p (manual picks are not capped).`);
         enforceLowPowerQualityCap(`low power on: ${reason}`);
     } else {
         console.log(`[Power] Low power mode OFF (${reason}).`);
@@ -1044,6 +956,8 @@ function initPowerMonitor() {
 
 function recordPageHidden(reason) {
     ABRState.pageHiddenAt = Date.now();
+    resetTencentStall(tcplayer);
+    if (tcplayer) tcplayer.__abrLastVideoAt = 0;
     console.log(`[Power] Page hidden (${reason}); stream=${ABRState.currentStream || '-'}, switching=${ABRState.isSwitching ? 'yes' : 'no'}.`);
 }
 
@@ -1066,8 +980,9 @@ function handlePageResume(reason, hiddenForOverride) {
     ABRState.resumeSeq += 1;
     ABRState.resumeGraceUntil = now + CONFIG.RESUME_STALL_GRACE_MS;
     console.log(`[Power] Page visible again after ${hiddenFor} ms (${reason}); checking playback.`);
-    pauseAbrBandwidthProbe('page resume');
+    resetTencentMediaQuality(tcplayer);
     if (!tcplayer) return;
+    tcplayer.__abrUpgradeTrialMonitorAt = 0;
     if (ABRState.isSwitching) {
         // The switch watchdog owns this attempt and already extends or rebuilds
         // it without the monitor loop; do not race it.
@@ -1191,6 +1106,18 @@ function armSwitchWatchdog(player, switchType, delayMs) {
         if (ABRState.switchStallCount === 0) {
             ABRState.switchStallCount = 1;
             if (playerHasMedia(player)) {
+                // Media decoded but playback never started. Before retrying,
+                // check the iOS Safari autoplay case: the element is paused by
+                // the browser while media is already flowing, so another
+                // player.play() cannot succeed without a gesture. Report the
+                // block so the embed can emit onSuccess(autoplayBlocked)
+                // instead of burning another window and timing out.
+                if (switchType === 'initial_start'
+                    && typeof player.paused === 'function' && player.paused()) {
+                    console.warn(`[ABR] Switch to ${target} has media but the element is paused; reporting an autoplay block.`);
+                    showAutoplayBlockedPrompt(player);
+                    if (player.__abrAutoplayBlocked) return;
+                }
                 // Media decoded but playback never started: resume instead of
                 // changing rung. If it still does not paint, the next timeout
                 // steps down.
@@ -1236,7 +1163,7 @@ function armSwitchWatchdog(player, switchType, delayMs) {
             return;
         }
         const reason = `switch to ${target} (${switchType}) did not start within ${timeoutMs} ms`;
-        if (switchType === 'upgrade' && ABRState.lastUpgradeFromStream) {
+        if (shouldRollbackUpgrade()) {
             // A failed climb goes back to the rung that was playing: this was a
             // bad upgrade, not a dead level, so the ladder must not walk on down.
             markUpgradeFailure(reason);
@@ -1256,7 +1183,7 @@ function armSwitchWatchdog(player, switchType, delayMs) {
         if (stallTarget && stallTarget !== target) {
             ABRState.isSwitching = false;
             console.warn(`[ABR] Switch to ${target} never delivered media within ${timeoutMs} ms; dropping to ${stallTarget}.`);
-            performDowngrade(reason, false, 0, stallTarget, { emergency: true });
+            performDowngrade(reason, false, stallTarget);
             return;
         }
         console.warn(`[ABR] Switch to ${target} is not starting; leaving the rung as it is.`);
@@ -1284,79 +1211,6 @@ function scheduleAudioOnlyReconnect(reason) {
         ABRState.isSwitching = true;
         await safeSwitchToStream(stream, 'audio_retry');
     }, CONFIG.AUDIO_ONLY_RECONNECT_DELAY_MS);
-}
-
-function maybeDowngradeByBandwidth(kbps, source, previousKbps = 0) {
-    const currentIndex = getCurrentStreamIndex();
-    if (currentIndex <= 0) {
-        ABRState.consecutiveProbeLowCount = 0;
-        return false;
-    }
-
-    const currentProfile = STREAM_LADDER[currentIndex];
-    const currentQuality = getQualityKey(currentProfile);
-    const threshold = DOWNGRADE_THRESHOLDS_KBPS[currentQuality];
-    const targetStream = selectDowngradeStreamForCurrent(kbps);
-    const targetIndex = STREAM_LADDER.findIndex(s => s.name === targetStream);
-    if (targetIndex >= 0 && targetIndex < currentIndex) {
-        const currentRank = getQualityRank(STREAM_LADDER[currentIndex]);
-        const targetRank = getQualityRank(STREAM_LADDER[targetIndex]);
-        const confirmCount = targetRank >= 0 && targetRank <= currentRank - 2
-            ? CONFIG.SEVERE_DOWNGRADE_CONFIRM_COUNT
-            : CONFIG.DOWNGRADE_CONFIRM_COUNT;
-        // A network handover often produces one collapsed probe before the new
-        // link settles. Do not let that single sample drop a rung; the next
-        // sample at the same level starts (and confirms) the downgrade.
-        if (previousKbps > 0
-            && kbps < previousKbps * CONFIG.PROBE_SUDDEN_DROP_RATIO
-            && ABRState.consecutiveProbeLowCount === 0) {
-            ABRState.consecutiveProbeLowTarget = null;
-            console.log(`[ABR] Ignoring sudden drop ${kbps} kbps (previous ${previousKbps} kbps); waiting for the next probe to confirm.`);
-            return false;
-        }
-        if (ABRState.consecutiveProbeLowTarget !== targetStream) {
-            ABRState.consecutiveProbeLowCount = 0;
-            ABRState.consecutiveProbeLowTarget = targetStream;
-        }
-        ABRState.consecutiveProbeLowCount++;
-        ABRState.consecutiveHighCount = 0;
-        markNetworkIssue(`${source} low: ${kbps} kbps < ${threshold} kbps threshold for ${currentQuality}`);
-        logAbrProbeProgress(`[ABR] Downgrade probe low x${ABRState.consecutiveProbeLowCount}/${confirmCount}: ${kbps} kbps < ${threshold} kbps threshold (${currentQuality}) via ${source} -> ${targetStream}`);
-        if (ABRState.consecutiveProbeLowCount >= confirmCount) {
-            performDowngrade(`${source} low: ${kbps} kbps < ${threshold} kbps threshold (${currentQuality}) -> ${targetStream}`, false, kbps);
-            ABRState.consecutiveProbeLowCount = 0;
-            ABRState.consecutiveProbeLowTarget = null;
-        }
-        return true;
-    }
-
-    ABRState.consecutiveProbeLowCount = 0;
-    ABRState.consecutiveProbeLowTarget = null;
-    return false;
-}
-
-async function probeAvailableBandwidth() {
-    const urls = resolveBandwidthTestUrls();
-
-    for (const baseUrl of urls) {
-        const separator = baseUrl.includes('?') ? '&' : '?';
-        const probeUrl = `${baseUrl}${separator}_probe=${Date.now()}`;
-        const rawKbps = await probeBandwidth(probeUrl);
-        const kbps = rawKbps === null ? null : parseFloat(rawKbps);
-        if (kbps > 0) {
-            ABRState.probedBandwidthKbps = kbps;
-            ABRState.lastProbeTime = Date.now();
-            ABRState.zeroBandwidthBackoffUntil = 0;
-            logBandwidthProbeResult(kbps, baseUrl);
-            return kbps;
-        }
-        console.warn(`[BW] probe source unavailable, trying fallback if configured: ${baseUrl}`);
-    }
-
-    ABRState.lastProbeTime = Date.now();
-    markNetworkIssue('bandwidth probe unavailable');
-    console.warn('[BW] All bandwidth probe sources unavailable; keep current stream.');
-    return null;
 }
 
 function getPlayerVolume() {
@@ -1495,35 +1349,12 @@ function logAudioStats(data) {
     }
 }
 
-function logBandwidthProbeResult(kbps, baseUrl) {
+function logAbrProgress(message) {
+    if (!CONFIG.DEBUG) return;
     const now = Date.now();
-    if (now - ABRState.lastBandwidthLogTime < CONFIG.BANDWIDTH_LOG_INTERVAL_MS) return;
-    ABRState.lastBandwidthLogTime = now;
-    console.log(`[BW] Available bandwidth probe result: ${kbps} kbps`);
-}
-
-function logAbrProbeProgress(message) {
-    const now = Date.now();
-    if (now - ABRState.lastAbrProbeLogTime < CONFIG.ABR_PROBE_LOG_INTERVAL_MS) return;
-    ABRState.lastAbrProbeLogTime = now;
+    if (now - ABRState.lastAbrLogTime < CONFIG.ABR_LOG_INTERVAL_MS) return;
+    ABRState.lastAbrLogTime = now;
     console.log(message);
-}
-
-function resolveBandwidthTestUrls() {
-    const configured = Array.isArray(CONFIG.BANDWIDTH_TEST_URLS)
-        ? CONFIG.BANDWIDTH_TEST_URLS
-        : [CONFIG.BANDWIDTH_TEST_URL].filter(Boolean);
-    const urls = [];
-    const add = value => {
-        if (!value) return;
-        try {
-            const resolved = new URL(value, window.location.href).href;
-            if (!urls.includes(resolved)) urls.push(resolved);
-        } catch (e) {}
-    };
-
-    configured.forEach(add);
-    return urls;
 }
 
 function playbackHealthyForUpgrade() {
@@ -1534,120 +1365,125 @@ function playbackHealthyForUpgrade() {
     return true;
 }
 
-async function maybeProbeAndUpgrade() {
-    if (!autoSelectActive || ABRState.isSwitching || ABRState.probeInFlight) return;
-    if (!playbackHealthyForUpgrade()) {
-        ABRState.consecutiveHighCount = 0;
-        return;
-    }
-    if (ABRState.lowPowerMode) {
-        // Saving power: no probe burst and no climb while the battery is low.
-        // Stall/error paths still downgrade without a probe.
-        logAbrProbeProgress('[BW] Probe paused while low power mode is on.');
-        ABRState.consecutiveHighCount = 0;
-        return;
-    }
-
-    const currentIndex = getCurrentStreamIndex();
-    if (currentIndex < 0) {
-        ABRState.consecutiveHighCount = 0;
-        return;
-    }
-
-    const now = Date.now();
-    const currentProfile = STREAM_LADDER[currentIndex];
-    maybeResetUpgradeFailure(now);
-    // A switch is left alone for SWITCH_PROBE_QUIET_MS, exactly like a manual
-    // quality pick: measuring the link while the new player handshakes only
-    // steals bandwidth from the connection that is still starting.
-    if (abrProbePaused(now)) {
-        logAbrProbeProgress(`[BW] Probe paused after a switch; ${Math.ceil((ABRState.probeQuietUntil - now) / 1000)}s left.`);
-        return;
-    }
-    if (now < ABRState.zeroBandwidthBackoffUntil) {
-        console.log(`[BW] Skip probe after 0 kbps result until ${new Date(ABRState.zeroBandwidthBackoffUntil).toISOString()}`);
-        return;
-    }
-    const audioOnly = isAudioOnlyStream(ABRState.currentStream, currentWebrtcUrl);
-    // Nothing to downgrade below audio-only, so keep the link quiet while the
-    // upgrade dwell or the failure backoff is still running.
-    if (audioOnly) {
-        if (now < ABRState.upgradeBackoffUntil) return;
-        if (!audioOnlyUpgradeAllowed(now)) return;
-    }
-    if (now - ABRState.lastProbeTime < CONFIG.UPGRADE_PROBE_INTERVAL_MS) return;
-    // Do not even start a probe whose result the cooldown would throw away.
-    if (!audioOnly && checkCooldown()) {
-        resetAbrCounters();
-        return;
-    }
-
-    let kbps = null;
-    const previousKbps = ABRState.probedBandwidthKbps;
-    const probePlayer = tcplayer;
-    const probeStream = ABRState.currentStream;
-    ABRState.probeInFlight = true;
-    try {
-        kbps = await probeAvailableBandwidth();
-    } finally {
-        ABRState.probeInFlight = false;
-    }
-    if (tcplayer !== probePlayer || ABRState.currentStream !== probeStream || ABRState.isSwitching) return;
-    if (kbps === null || kbps <= 0) return;
-
-    if (!audioOnly && checkCooldown()) {
-        resetAbrCounters();
-        return;
-    }
-
-    if (maybeDowngradeByBandwidth(kbps, 'bandwidth probe', previousKbps)) {
-        return;
-    }
-
-    // Downgrades stay available while upgrades are paused; only the climb back
-    // up waits for the failure backoff to expire.
-    if (Date.now() < ABRState.upgradeBackoffUntil) {
-        if (ABRState.consecutiveHighCount > 0) {
-            console.log(`[ABR] Upgrade paused until ${new Date(ABRState.upgradeBackoffUntil).toISOString()} after ${ABRState.upgradeFailureCount} failure(s).`);
-        }
-        ABRState.consecutiveHighCount = 0;
-        return;
-    }
-
-    if (getQualityRank(currentProfile) >= QUALITY_ORDER.length - 1) {
-        ABRState.consecutiveHighCount = 0;
-        return;
-    }
-
-    const threshold = UPGRADE_THRESHOLDS_KBPS[getQualityKey(currentProfile)];
-    if (!threshold) return;
-
-    const nextStream = getNextQualityStreamName(currentProfile);
-    if (!nextStream) return;
-
-    const confirmCount = audioOnly
-        ? CONFIG.AUDIO_ONLY_UPGRADE_CONFIRM_COUNT
-        : CONFIG.UPGRADE_CONFIRM_COUNT;
-
-    if (kbps >= threshold) {
-        ABRState.consecutiveHighCount++;
-        ABRState.consecutiveLowCount = 0;
-        ABRState.consecutiveProbeLowCount = 0;
-        logAbrProbeProgress(`[ABR] Upgrade probe good x${ABRState.consecutiveHighCount}/${confirmCount}: ${kbps} >= ${threshold} kbps`);
-        if (ABRState.consecutiveHighCount >= confirmCount) {
-            performUpgrade(nextStream, `probe bandwidth stable: ${kbps} >= ${threshold} kbps`);
-        }
-    } else {
-        logAbrProbeProgress(`[ABR] Upgrade probe not enough: ${kbps} < ${threshold} kbps`);
-        ABRState.consecutiveHighCount = 0;
-    }
+// Timestamps and counters are comparable only within the same receiving path.
+function resetTencentMediaQuality(player) {
+    if (player) player.__abrMediaQuality = null;
 }
 
+function mediaCounterDelta(current, previous, key) {
+    const delta = current?.[key] - previous?.[key];
+    return Number.isFinite(delta) && delta >= 0 ? delta : null;
+}
 
-// A fatal player error drops a video rung, but it must use the same fixed
-// landing point as a bandwidth downgrade: 1440p/1080p/720p -> 360p, and only
-// 360p -> audio. A dead 1080p stream is not a reason to jump all the way to
-// audio-only.
+function observeTencentMediaQuality(player, sample) {
+    if (!autoSelectActive || player !== tcplayer || ABRState.isSwitching ||
+        !canReportTencentStall(player) || player.paused()) {
+        resetTencentMediaQuality(player);
+        return;
+    }
+
+    const { peer, pairId, protocol, video, audio, audioOnly, fps, rtt } = sample;
+    const report = audioOnly ? audio : video;
+    if (!peer || !Number.isFinite(report?.timestamp)) {
+        resetTencentMediaQuality(player);
+        return;
+    }
+
+    const state = player.__abrMediaQuality;
+    const previous = state?.sample;
+    const elapsed = report.timestamp - (audioOnly ? previous?.audio : previous?.video)?.timestamp;
+    if (!state || previous.peer !== peer || previous.pairId !== pairId ||
+        previous.protocol !== protocol || previous.audioOnly !== audioOnly ||
+        previous.video?.id !== video?.id || previous.audio?.id !== audio?.id ||
+        elapsed < 0 || elapsed > CONFIG.MEDIA_SAMPLE_MAX_MS) {
+        player.__abrMediaQuality = {
+            sample, minRtt: Infinity, delayBaseline: null,
+            settledMs: 0, badMs: 0, healthyMs: 0, trialMs: 0, trialHealthyMs: 0
+        };
+        return;
+    }
+    if (!(elapsed > 0)) return;
+    state.sample = sample;
+
+    const delta = key => mediaCounterDelta(report, audioOnly ? previous.audio : previous.video, key);
+    const emitted = delta('jitterBufferEmittedCount');
+    const delayTotal = delta('jitterBufferDelay');
+    const delay = emitted > 0 && delayTotal !== null ? delayTotal / emitted : null;
+    const tcpDelay = protocol === 'tcp' && delay !== null && state.delayBaseline !== null &&
+        delay - state.delayBaseline > 0.15;
+    if (delay !== null) {
+        // Buffer delay can settle at a new level while playback stays smooth.
+        // Judge new growth against a recent baseline instead of the startup low.
+        const baseline = state.delayBaseline ?? delay;
+        const weight = 1 - Math.exp(-elapsed / CONFIG.MEDIA_DELAY_BASELINE_MS);
+        state.delayBaseline = baseline + (delay - baseline) * weight;
+    }
+    if (rtt > 0) state.minRtt = Math.min(state.minRtt, rtt);
+    const highRtt = rtt > 0.8 || (rtt > 0.25 && rtt - state.minRtt > 0.15);
+    const received = delta('packetsReceived');
+    const lost = delta('packetsLost');
+    const udpLoss = protocol === 'udp' && received > 0 && lost / (received + lost) >= 0.02;
+    const networkPressure = highRtt || udpLoss || tcpDelay;
+    state.settledMs += elapsed;
+    if (state.settledMs < CONFIG.MEDIA_SETTLE_MS) return;
+
+    const decoded = mediaCounterDelta(video, previous.video, 'framesDecoded');
+    const arrivals = mediaCounterDelta(video, previous.video, 'framesReceived');
+    const rate = frames => frames === null ? null : frames * 1000 / elapsed;
+    const decodedFps = rate(decoded);
+    const threshold = PLAYBACK_LOW_FPS_THRESHOLD;
+    const froze = delta('freezeCount') > 0;
+    const longFreeze = delta('totalFreezesDuration') >= 0.5;
+    const droppedFrames = delta('framesDropped');
+    const lowFps = decodedFps !== null && decodedFps < threshold;
+    const videoDegraded = decoded === 0 || longFreeze || (lowFps &&
+        ((Number.isFinite(fps) && fps < threshold) || rate(arrivals) >= threshold ||
+         rate(emitted) >= threshold || droppedFrames > 0 || froze || networkPressure));
+    const audioSamples = mediaCounterDelta(audio, previous.audio, 'jitterBufferEmittedCount');
+    const audioPackets = mediaCounterDelta(audio, previous.audio, 'packetsReceived');
+    const audioProgress = audioSamples > 0 || (audioSamples === null && audioPackets > 0);
+    const bad = !audioOnly && videoDegraded;
+    const healthy = !networkPressure && (audioOnly ? audioProgress :
+        decodedFps !== null && decodedFps >= threshold && !froze &&
+        (!Number.isFinite(fps) || fps >= threshold) && audioSamples !== 0);
+    state.badMs = bad ? state.badMs + elapsed : 0;
+    state.healthyMs = healthy ? state.healthyMs + elapsed : 0;
+
+    const details = `transport=${protocol || '-'} fps=${decodedFps?.toFixed(1) ?? '-'} ` +
+        `rtpLoss=${lost ?? '-'} jitterDelayMs=${delay === null ? '-' : Math.round(delay * 1000)} ` +
+        `rttMs=${rtt > 0 ? Math.round(rtt * 1000) : '-'} freeze=${froze}`;
+
+    if (state.badMs >= CONFIG.MEDIA_DOWNGRADE_MS) {
+        if (networkPressure) markNetworkIssue(`WebRTC media degraded (${details})`);
+        const target = getPreviousQualityStreamName(getCurrentStreamIndex());
+        if (target || shouldRollbackUpgrade()) performDowngrade(`WebRTC media degraded (${details})`, false, target);
+        return;
+    }
+
+    if (shouldRollbackUpgrade()) {
+        state.trialMs += elapsed;
+        if (healthy) state.trialHealthyMs += elapsed;
+        if (healthy && state.trialMs >= CONFIG.UPGRADE_PROBATION_MS &&
+            state.trialHealthyMs >= CONFIG.UPGRADE_PROBATION_HEALTHY_MS) {
+            ABRState.lastUpgradeFromStream = null;
+            ABRState.upgradeFailureCount = 0;
+            rememberAbrPlaybackQuality(ABRState.currentStream);
+            console.log(`[ABR] WebRTC upgrade confirmed: ${ABRState.currentStream} (${details})`);
+        } else if (state.trialMs >= CONFIG.UPGRADE_PROBATION_LIMIT_MS) {
+            performDowngrade(`WebRTC upgrade did not stabilize (${details})`);
+        }
+        return;
+    }
+
+    if (state.healthyMs < CONFIG.MEDIA_UPGRADE_HEALTHY_MS || ABRState.lowPowerMode ||
+        Date.now() < ABRState.upgradeBackoffUntil || !playbackHealthyForUpgrade()) return;
+
+    const target = getNextQualityStreamName(getCurrentStreamIndex());
+    if (target) performUpgrade(target, `WebRTC playback healthy for ${Math.round(state.healthyMs / 1000)}s (${details})`);
+}
+
+// A fatal player error keeps the emergency landing unless there is an upgrade
+// trial in progress. In that case it returns to the rung that last played.
 function getFatalDowngradeTarget() {
     if (shouldRollbackUpgrade()) return ABRState.lastUpgradeFromStream;
     const currentIndex = getCurrentStreamIndex();
@@ -1682,59 +1518,19 @@ function retrySameRungAfterError(errCode) {
     return true;
 }
 
-// `targetOverride` lets the caller name the landing (a stall goes straight to
-// 360p); `options.emergency` skips the 50 s cooldown, because a picture that has
-// already stopped cannot wait for the switch that created the window. Bandwidth
-// and cooldown-driven downgrades keep the cooldown gate.
-function performDowngrade(reason, force = false, measuredKbps = 0, targetOverride = null, options = {}) {
-    if (!autoSelectActive) return;
+function performDowngrade(reason, force = false, targetOverride = null) {
+    if (!autoSelectActive || (ABRState.isSwitching && !force)) return;
 
-    let targetStream = CONFIG.DEFAULT_FALLBACK_STREAM;
-
+    if (shouldRollbackUpgrade() || force) markUpgradeFailure(reason);
+    const targetStream = force ? getFatalDowngradeTarget() || CONFIG.DEFAULT_FALLBACK_STREAM :
+        ABRState.lastUpgradeFromStream || targetOverride || getStallDowngradeTarget();
     if (force) {
-        // A fatal player error means the current rung cannot hold on this link.
-        // Record it so the ABR does not climb straight back into the same error,
-        // but keep the normal rung-by-rung landing instead of forcing audio.
-        markUpgradeFailure(reason);
-        targetStream = getFatalDowngradeTarget() || CONFIG.DEFAULT_FALLBACK_STREAM;
         console.warn(`[ABR] DOWNGRADE triggered on fatal error! ${reason}. ${ABRState.currentStream} -> ${targetStream}`);
         ABRState.isSwitching = true;
         safeSwitchToStream(targetStream, 'downgrade');
         return;
     }
-
-    if (ABRState.isSwitching) {
-        console.warn(`[ABR] Ignored Downgrade (${reason}) because switching is in progress.`);
-        return;
-    }
-
-    if (checkCooldown() && !options.emergency) {
-        console.log(`[ABR] Downgrade ignored due to cooldown. Reason: ${reason}`);
-        return;
-    }
-
     const currentIndex = getCurrentStreamIndex();
-    if (currentIndex <= 0) {
-        ABRState.consecutiveLowCount = 0;
-        return;
-    }
-
-    if (targetOverride) {
-        // The caller knows the landing (a stall drops straight to 360p). A stall
-        // during an upgrade probation is still the climb's fault, so it keeps
-        // the failure backoff even though the landing is the safe rung.
-        if (shouldRollbackUpgrade()) markUpgradeFailure(`rollback during probation: ${reason}`);
-        targetStream = targetOverride;
-    } else if (shouldRollbackUpgrade()) {
-        targetStream = ABRState.lastUpgradeFromStream;
-        markUpgradeFailure(`rollback during probation: ${reason}`);
-        console.warn(`[ABR] rollback upgrade during probation. Backoff until ${new Date(ABRState.upgradeBackoffUntil).toISOString()}`);
-    } else if (measuredKbps > 0) {
-        targetStream = selectDowngradeStreamForCurrent(measuredKbps) || getDowngradeTargetStreamName(currentIndex) || getPreviousQualityStreamName(currentIndex);
-    } else {
-        targetStream = getDowngradeTargetStreamName(currentIndex) || getPreviousQualityStreamName(currentIndex);
-    }
-
     const targetIndex = STREAM_LADDER.findIndex(s => s.name === targetStream);
     const currentRank = getQualityRank(STREAM_LADDER[currentIndex]);
     const targetRank = getQualityRank(STREAM_LADDER[targetIndex]);
@@ -1752,11 +1548,6 @@ function performUpgrade(targetStream, reason) {
         console.log(`[ABR] Upgrade ignored during failure backoff (${reason}).`);
         return;
     }
-    const audioOnly = isAudioOnlyStream(ABRState.currentStream, currentWebrtcUrl);
-    if (!audioOnly && checkCooldown()) {
-        console.log(`[ABR] Upgrade ignored due to cooldown. Reason: ${reason}`);
-        return;
-    }
     if (!playbackHealthyForUpgrade()) {
         console.log(`[ABR] Upgrade ignored because playback is not healthy. Reason: ${reason}`);
         return;
@@ -1772,11 +1563,10 @@ function performUpgrade(targetStream, reason) {
         console.log(`[ABR] Upgrade to ${targetStream} blocked by low power mode (cap ${CONFIG.LOW_POWER_MAX_QUALITY}).`);
         return;
     }
-    if (targetStream && targetIndex >= 0 && targetRank === currentRank + 1) {
+    if (targetStream && targetIndex >= 0 && targetStream === getNextQualityStreamName(currentIndex)) {
         console.log(`[ABR] UPGRADE triggered! Reason: ${reason}. ${ABRState.currentStream} -> ${targetStream}`);
         ABRState.isSwitching = true;
         ABRState.lastUpgradeFromStream = ABRState.currentStream;
-        ABRState.lastUpgradeTime = Date.now();
         safeSwitchToStream(targetStream, 'upgrade');
     }
 }
@@ -1805,10 +1595,37 @@ const WEBRTC_EVENT_NAMES = {
   1008: 'pull-success'
 };
 
+function reportPlayDuration() {
+  if (!playDurationReport) return;
+  const now = performance.now();
+  const duration = Math.round(now - playDurationReport.lastReportedAt);
+  if (duration <= 0) return;
+  playDurationReport.lastReportedAt = now;
+  ApiPostEndPlay(playDurationReport.source, duration);
+}
+
+function startPlayDurationReporting(source) {
+  if (!source || playDurationReport) return;
+  playDurationReport = {
+    source,
+    lastReportedAt: performance.now(),
+    timer: setInterval(reportPlayDuration, PLAY_DURATION_REPORT_MS)
+  };
+}
+
+function stopPlayDurationReporting() {
+  if (!playDurationReport) return;
+  clearInterval(playDurationReport.timer);
+  reportPlayDuration();
+  playDurationReport = null;
+}
+
 function destroyPlayer() {
   hideAutoplayBlockedPrompt();
+  window.WebRtcPresentation?.detach();
+  window.HttpStreamPlayer?.destroy();
   if (monitorTimer) { clearInterval(monitorTimer); monitorTimer = null; }
-  if (playTimer) { clearInterval(playTimer); playTimer = null; }
+  stopPlayDurationReporting();
   clearSwitchWatchdog();
   clearAudioOnlyReconnectTimer();
   localAudioOnlyMode = false;
@@ -1841,6 +1658,7 @@ function destroyPlayer() {
     }
   } catch(e){}
   detachResolutionMonitor();
+  clearTencentIceTransport(tcplayer);
   try { if (tcplayer && tcplayer.dispose) tcplayer.dispose(); } catch(e){}
   tcplayer = null;
   try { if (typeof PpcdnPlayer !== 'undefined' && PpcdnPlayer && typeof PpcdnPlayer.destroy === 'function') PpcdnPlayer.destroy(); } catch(e){}
@@ -1849,6 +1667,10 @@ function destroyPlayer() {
 
 function attachPlayer(options) {
   playerGeneration += 1;
+  if (!options.abrSwitch) {
+    ABRState.lastUpgradeFromStream = null;
+    resetUpgradeFailureState();
+  }
   // Idempotent; main.js also calls this at startup. It is here so a standalone
   // abrplayer.js usage (or a page that never runs main.js) still gets the
   // battery/page-suspension handling.
@@ -1883,10 +1705,10 @@ function attachPlayer(options) {
   if (typeof reattachFrozenFrame === 'function') reattachFrozenFrame();
 
   const audioOnly = !!options.audioOnly || isAudioOnlyStream(ABRState.currentStream, options.source);
+  const videoOnlyTest = !audioOnly && new URLSearchParams(window.location?.search).get('tencentVideoOnly') === '1';
   localAudioOnlyMode = audioOnly;
   localAudioOnlySourceStream = audioOnly ? (options.audioOnlySourceStream || getBareStreamNameFromUrl(options.source) || null) : null;
   // Freshly entering audio-only (or reconnecting it) restarts the upgrade dwell.
-  ABRState.audioOnlySince = audioOnly ? Date.now() : 0;
   setVideoPlaybackVisible(!audioOnly);
   if (audioOnly && typeof renderAudioFallbackSnapshot === 'function') {
     // Show the last captured frame immediately instead of a blank player.
@@ -1907,7 +1729,7 @@ function attachPlayer(options) {
       connectRetryDelay: 1,
       connectRetryCount: 3,
       receiveVideo: !audioOnly,
-      receiveAudio: true,
+      receiveAudio: !videoOnlyTest,
       fallback: false,
       showLog: false
     },
@@ -1931,21 +1753,42 @@ function attachPlayer(options) {
   }
   if (typeof armPlayResultTimer === 'function') armPlayResultTimer();
   const player = tcplayer;
+  const selectedQuality = getQualityKey(options.quality);
+  const streamName = getBareStreamNameFromUrl(options.source);
+  const profile = getStreamProfile(ABRState.currentStream) || (streamName && getStreamProfile(streamName));
+  const quality = audioOnly ? 'bottom' : selectedQuality && selectedQuality !== 'auto'
+    ? selectedQuality : getQualityKey(profile) || getStreamNameQualityKey(streamName) || 'standard';
+  configureTencentIceTransport(player, quality);
+  player.__abrTencentVideoOnlyTest = videoOnlyTest;
+  if (videoOnlyTest) console.log('[Tencent-Diag] Receiving video only with native presentation');
+  configureTencentPlayoutBuffer(player);
+  if (typeof refreshTencentPlayStats === 'function') refreshTencentPlayStats(player);
+  // TCPlayer exposes the browser's autoplay block as its own `blocked` event.
+  // The WebRTC tech fires it when TXLivePlayer reports -2003 while the video
+  // track is active (media flowing but the <video> element is paused), and the
+  // non-WebRTC autoplay path fires it when play() rejects. The play() promise
+  // we catch below is not reliable: video.js silences the deferred play-on-
+  // loadstart promise and TCPlayer's autoplay catch only covers non-WebRTC
+  // sources, so on iOS Safari the rejection never reaches handlePlayRejection.
+  // Without this listener the embed reports neither onAutoplayBlocked nor the
+  // autoplay-blocked onSuccess, and the parent's loading mask stays up until
+  // the viewer re-picks a quality (which supplies the user gesture).
+  player.on('blocked', function () {
+    if (tcplayer !== player) return;
+    showAutoplayBlockedPrompt(player);
+  });
   const attachAt = Date.now();
   // Media-stall bookkeeping for this player instance (see
   // maybeDowngradeForMediaStall): `__abrLastVideoAt` only moves when the
   // cumulative counters prove new frames arrived.
   player.__abrMediaSeen = false;
   player.__abrMediaStallHandled = false;
-  player.__abrBufferingSince = 0;
+  resetTencentStall(player);
   player.__abrLastStatsAt = 0;
   player.__abrLastVideoAt = 0;
   player.__abrLastVideoBytes = 0;
   player.__abrLastVideoFrames = 0;
   armSwitchWatchdog(player, superviseInitialStart ? 'initial_start' : undefined);
-  // A freshly attached player (initial start or an ABR switch) owns the link
-  // for the next few seconds; keep the bandwidth probe out of it.
-  pauseAbrBandwidthProbe(`player attached for ${ABRState.currentStream || 'start'}`);
   applyPlayerAudioSettings();
   try {
       player.ready(function() {
@@ -1976,13 +1819,8 @@ function attachPlayer(options) {
               console.log(`[WebRTC] event=${d.code} ${WEBRTC_EVENT_NAMES[d.code] || ''} after ${Date.now() - attachAt} ms (${ABRState.currentStream || 'stream'})`);
           }
       }
-      if (d.code === 1009 && !player.__abrBufferingSince) {
-          player.__abrBufferingSince = Date.now();
-      } else if (d.code === 1010 && player.__abrBufferingSince) {
-          const stalledMs = Date.now() - player.__abrBufferingSince;
-          player.__abrBufferingSince = 0;
-          downgradeForHeavyLag(stalledMs, 'buffering');
-      }
+      if (d.code === 1009) beginTencentBuffering(player);
+      else if (d.code === 1010) finishTencentBuffering(player);
     } catch(e){}
   };
   tcplayer.on('debug', playerHandlers.debug);
@@ -1998,8 +1836,6 @@ function attachPlayer(options) {
         const audioActive = hasActiveAudioStats(data && data.audio);
         console.log(`[Stats] first data after ${Date.now() - attachAt} ms (audio=${audioActive ? 'yes' : 'no'}, video=${Number(data && data.video && data.video.bitrate) || 0})`);
       }
-      const vBitrate = (data.video && data.video.bitrate) ? parseInt(data.video.bitrate / 1000) : 0;
-      ABRState.currentReceiveKbps = vBitrate; 
       logAudioStats(data);
       if (data && data.video) {
         // Liveness for the switch watchdog: the connection is delivering a
@@ -2019,12 +1855,12 @@ function attachPlayer(options) {
           clearAudioOnlyReconnectTimer();
       }
       
-      if (typeof onPlayStats === 'function') onPlayStats(data);
+      if (typeof onPlayStats === 'function') onPlayStats(data, player);
     } catch(e){}
   };
   tcplayer.on('webrtcstats', playerHandlers.webrtcstats);
 
-  const commonEvents = ['loadstart','error','playing','play','pause','ended'];
+  const commonEvents = ['loadstart','error','waiting','playing','play','pause','ended'];
   commonEvents.forEach(function(evt){
     const handler = async function(event){
         // Ignore events emitted by a player a newer switch already replaced.
@@ -2032,7 +1868,13 @@ function attachPlayer(options) {
         if (evt === 'play') {
           ABRState.userPaused = false;
           startPlayTime = Date.now();
+        } else if (evt === 'ended') {
+          stopPlayDurationReporting();
         } else if (evt === 'pause') {
+          player.__abrUpgradeTrialMonitorAt = 0;
+          resetTencentStall(player);
+          player.__abrLastVideoAt = 0;
+          stopPlayDurationReporting();
           // Only a pause right after a real input is the viewer's own: Safari
           // pauses media while suspending the page and may deliver that pause
           // before the visibility event, so "page looks visible" is not enough.
@@ -2041,18 +1883,21 @@ function attachPlayer(options) {
               ABRState.userPaused = true;
               console.log('[Power] Playback paused by the viewer.');
           }
+        } else if (evt === 'waiting') {
+          beginTencentBuffering(player);
         } else if (evt === 'playing') {
+          if (finishTencentBuffering(player) || tcplayer !== player) return;
           player.__abrAutoplayBlocked = false;
           hideAutoplayBlockedPrompt();
           ABRState.userPaused = false;
-          if (!ABRState.currentStreamHasPlayed) player.__abrBufferingSince = 0;
           clearSwitchWatchdog();
           resetSwitchStallState(null);
-          // Playback started: give the new stream an undisturbed window before
-          // the ABR measures the link again.
-          pauseAbrBandwidthProbe(`playback of ${ABRState.currentStream || 'stream'} started`);
           const runtimeAudioOnly = audioOnly || localAudioOnlyMode || isAudioOnlyStream(ABRState.currentStream, currentWebrtcUrl);
           if (!runtimeAudioOnly) {
+            if (player.videoWidth() && player.videoHeight()) {
+              player.__abrVideoLoadTimeMs ??= Date.now() - attachAt;
+              if (typeof refreshTencentPlayStats === 'function') refreshTencentPlayStats(player);
+            }
             // Fixed canvas: fwh = 1280x720, fwv = 720x1280 (see getCanvasProfile).
             updateCanvasProfile(ABRState.currentStream);
           }
@@ -2096,18 +1941,14 @@ function attachPlayer(options) {
           if (startPlayTimeLast !== -1){
               diffFromLastPlay = startPlayTime - startPlayTimeLast;
           }
-          if (diffMs >= 50) {
+          if (!ABRState.currentStreamHasPlayed || diffMs >= 50) {
               ApiPostStartPlay(currentWebrtcUrl, true, "ok", diffMs, diffFromLastPlay, supportsHEVC());
           }
           startPlayTimeLast = new Date();
           
-          if (playTimer) clearInterval(playTimer);
-          playTimer = setInterval(() => {
-              ApiPostEndPlay(currentWebrtcUrl, 6000);
-          }, 6000);
+          if (tcplayer === player) startPlayDurationReporting(options.source);
 
           ABRState.isSwitching = false;
-          ABRState.consecutiveHighCount = 0;
           // The rung painted: a later error is a real degradation, not a failed
           // start, so the same-rung retry no longer applies. Reset it so the
           // rung can use its retry again on a future visit.
@@ -2125,10 +1966,7 @@ function attachPlayer(options) {
             }
             ABRState.lastErrorTime = Date.now();
             ABRState.lastErrorCode = errCode;
-            // Whatever comes next (retry, fallback, downgrade), it needs the
-            // link quiet: no ABR probe while the player is being rebuilt.
-            pauseAbrBandwidthProbe(`player error ${errCode}`);
-            
+            resetTencentMediaQuality(player);
             if (isFatalPlayerError(errCode)) {
                 if (audioOnlyError) {
                     console.warn(`[ABR] Ignored player error ${errCode} on audio-only fallback stream; scheduling a reconnect.`);
@@ -2145,6 +1983,12 @@ function attachPlayer(options) {
                 if (Number(errCode) === -2004) {
                     const bufferingMs = player.__abrBufferingSince ? Date.now() - player.__abrBufferingSince : 0;
                     if (downgradeForHeavyLag(Math.max(bufferingMs, mediaStallMs(player)), 'before connection failure')) return;
+                    const stalledSince = player.__abrVideoStallSince || player.__abrBufferingSince;
+                    if (stalledSince) reportTencentStall(player, Date.now() - stalledSince);
+                }
+                if (shouldRollbackUpgrade()) {
+                    performDowngrade(`Player Error Code: ${errCode}`, true);
+                    return;
                 }
                 // The rung the ABR just switched to never painted: retry it once
                 // the way a viewer would re-pick the same quality, before the
@@ -2193,9 +2037,7 @@ function attachPlayer(options) {
 function startMonitorLoop() {
     if (monitorTimer) clearInterval(monitorTimer);
 
-    resetAbrCounters();
-    
-    monitorTimer = setInterval(async () => {
+    monitorTimer = setInterval(() => {
         const tickAt = Date.now();
         const lastTickAt = Number(ABRState.lastMonitorTickAt) || 0;
         ABRState.lastMonitorTickAt = tickAt;
@@ -2211,8 +2053,7 @@ function startMonitorLoop() {
 
         if (ABRState.isSwitching) return;
 
-        // Heavy lag first: it is an emergency and must not wait for the switch
-        // cooldown or a probe. A stream that stopped delivering video lands on
+        // A stream that stopped delivering video lands on
         // 360p here even when the SDK never reported a buffer stall.
         if (maybeDowngradeForMediaStall()) return;
 
@@ -2220,26 +2061,25 @@ function startMonitorLoop() {
         // switch (or before the player attached) has no rung to cap yet.
         if (enforceLowPowerQualityCap('monitor tick')) return;
 
-        const audioOnly = isAudioOnlyStream(ABRState.currentStream, currentWebrtcUrl);
-        if (!audioOnly && checkCooldown()) {
-            resetAbrCounters();
+        // A new rung may paint even when its WebRTC stats are unavailable.
+        // Bound the trial in foreground playing time in that case as well.
+        if (!shouldRollbackUpgrade() || !canReportTencentStall(tcplayer) || tcplayer.paused()) {
+            tcplayer.__abrUpgradeTrialMonitorAt = 0;
             return;
         }
-
-        const currentIndex = getCurrentStreamIndex();
-        if (currentIndex < 0) return;
-
-        await maybeProbeAndUpgrade();
+        tcplayer.__abrUpgradeTrialMonitorAt ||= tickAt;
+        if (tickAt - tcplayer.__abrUpgradeTrialMonitorAt >= CONFIG.UPGRADE_STATS_TIMEOUT_MS) {
+            performDowngrade('WebRTC upgrade could not be confirmed');
+        }
     }, CONFIG.MONITOR_INTERVAL_MS);
 }
 
 async function safeSwitchToStream(streamKey, switchType = 'manual') {
   const switchGen = playerGeneration;
+  const keepTrial = switchType === 'upgrade' || (switchType === 'resume' && shouldRollbackUpgrade());
   const targetAudioOnlyByName = isAudioOnlyStream(streamKey, '');
   const playbackStreamKey = targetAudioOnlyByName ? getAudioOnlyPlaybackStreamName(streamKey) : streamKey;
-  // The ABR must not sample the link while this switch is settling.
-  pauseAbrBandwidthProbe(`switch to ${streamKey}`);
-
+  resetTencentMediaQuality(tcplayer);
   // Same pre-flight as a manual quality pick (main.js:startLevelStream): run the
   // capability/stat init that every manual switch awaits, so an ABR switch
   // enters attachPlayer through the identical sequence (and logs the same
@@ -2263,16 +2103,18 @@ async function safeSwitchToStream(streamKey, switchType = 'manual') {
   }
   if (!url) {
       console.warn(`[Switch] Failed to get URL for ${playbackStreamKey}`);
+      if (switchType === 'upgrade') {
+          markUpgradeFailure('upgrade URL unavailable');
+          ABRState.lastUpgradeFromStream = null;
+      }
+      if (!keepTrial) ABRState.lastUpgradeFromStream = null;
       ABRState.isSwitching = false;
       return;
   }
-  if (typeof getBareStreamNameFromUrl === 'function') {
-      const urlStream = getBareStreamNameFromUrl(url);
-      if (urlStream && urlStream !== playbackStreamKey) {
-          console.warn(`[Switch] Refuse mismatched URL. requested=${playbackStreamKey}, logical=${streamKey}, urlStream=${urlStream}`);
-          ABRState.isSwitching = false;
-          return;
-      }
+  if (switchType === 'upgrade' && isCurrentVideoSource(url)) {
+      ABRState.isSwitching = false;
+      ABRState.lastUpgradeFromStream = null;
+      return;
   }
   const targetAudioOnly = targetAudioOnlyByName || isAudioOnlyStream(streamKey, url);
   if (!targetAudioOnly) {
@@ -2289,7 +2131,8 @@ async function safeSwitchToStream(streamKey, switchType = 'manual') {
       setVideoPlaybackVisible(true);
   }
 
-  const sourceSuffix = playbackStreamKey !== streamKey ? ` via ${playbackStreamKey}` : '';
+  const actualStream = getBareStreamNameFromUrl(url) || playbackStreamKey;
+  const sourceSuffix = actualStream !== streamKey ? ` via ${actualStream}` : '';
   console.log(`[Switch] Executing switch to: ${streamKey}${sourceSuffix}`);
   ABRState.currentStream = streamKey;
   ABRState.lastSwitchType = switchType;
@@ -2299,26 +2142,23 @@ async function safeSwitchToStream(streamKey, switchType = 'manual') {
   }
   resetSwitchStallState(streamKey);
   if (switchType === 'manual') resetUpgradeFailureState();
-  rememberAbrPlaybackQuality(streamKey);
+  if (!keepTrial) {
+      ABRState.lastUpgradeFromStream = null;
+      rememberAbrPlaybackQuality(streamKey);
+  }
   currentWebrtcUrl = url;
   const webrtcInput = document.getElementById('webrtc');
   if (webrtcInput) webrtcInput.value = url;
-  if (switchType !== 'audio_retry') {
-      ABRState.lastSwitchTime = Date.now();
-  }
-  if (switchType !== 'upgrade') {
-      ABRState.lastUpgradeFromStream = null;
-      ABRState.lastUpgradeTime = 0;
-  }
-  clearUpgradeProbeState();
   setCookie('phil_stream_choice', streamKey, 1);
   setCookie('phil_stream_url', url, 1);
 
   if (typeof beginPlayAttempt === 'function') beginPlayAttempt('abr');
   attachPlayer({
       source: url,
+      quality: level,
       audioOnly: targetAudioOnly,
-      audioOnlySourceStream: targetAudioOnly ? playbackStreamKey : ''
+      audioOnlySourceStream: targetAudioOnly ? playbackStreamKey : '',
+      abrSwitch: true
   });
   // The frozen cover stays up here on purpose: it is removed by the new
   // player's `playing` handler (or the guard/error path), not right after

@@ -14,7 +14,7 @@
 
 本次重点验证：
 
-- `auto` 模式根据实测带宽自动升级/降级，升级一次测速满足即可触发，降级需连续低带宽确认。
+- `auto` 模式根据 WebRTC 接收和播放状态自动升降档。
 - `720P` 在浏览器支持 HEVC 时优先播放 `{siteName}_standard_hevc`，失败时回退 `{siteName}_standard`。
 - 网络极差时进入 `audio` 兜底，隐藏/冻结视频画面，音频保持播放或可恢复。
 - 手动选择 `1080P`、`720P`、`360P`、`audio` 均可按预期请求对应流。
@@ -68,7 +68,7 @@ multipusher 推 5 档流到腾讯云直播：
 | 1080P | `{siteName}` | H.264 | 2000 kbps | 最高画质 |
 | 720P HEVC | `{siteName}_standard_hevc` | HEVC | 600 kbps | 720P 优选流，浏览器支持 HEVC 时优先使用 |
 | 720P H.264 | `{siteName}_standard` | H.264 | 1000 kbps | 720P 回退流 |
-| 360P | `{siteName}_economic` | H.264 + AAC | 400 kbps + 128 kbps audio | 低带宽视频流；audio 档也复用这一路并禁用/隐藏 video |
+| 360P | `{siteName}_economic` | H.264 + AAC | 400 kbps + 128 kbps audio | 低带宽视频流；audio 档仅接收所选签名流的音轨 |
 
 最高档流名是 `{siteName}`，没有 `_high` 后缀。这是为了兼容原来的OBS单一推流场景。
 
@@ -97,34 +97,7 @@ audio 兜底说明：
 
 ## 4. 当前 ABR 策略
 
-> **注意：本节阈值是旧快照，已与代码不一致。** 当前实现的完整算法见
-> [`tencent-abr-algorithm.md`](./tencent-abr-algorithm.md)。
-
-当前代码实现的阈值如下：
-
-```javascript
-const UPGRADE_THRESHOLDS_KBPS = {
-  bottom: 300,
-  economic: 600,
-  standard: 1500
-};
-
-const DOWNGRADE_THRESHOLDS_KBPS = {
-  bottom: 100,
-  economic: 250,
-  standard: 500,
-  high: 1200
-};
-```
-
-策略说明：
-
-- 升级：一次测速满足阈值即可升级。
-- 降级：连续 3 次低于降级阈值才降级。
-- 切流冷却时间：50 秒。
-- 升级后 15 秒内如果出现异常，会回滚并进入升级 backoff。
-- standard 与 standard_hevc 共用 standard 质量等级阈值。
-- 当前测速资源为同源静态文件 `NIOES8001.jpeg`。
+Tencent WebRTC 自动档按播放质量处理升降档。持续低帧率或冻结先降一档。连续健康 25 秒后试升，在目标档确认播放稳定。试升失败回原档并退避。详细参数见 [Tencent ABR 算法](./tencent-abr-algorithm.md)。
 
 ## 5. 测试账号和入口参数
 
@@ -171,25 +144,15 @@ Site/View 联动：
 
 ### 6.3 Auto ABR 升降级
 
-> 阈值与确认次数以 [`tencent-abr-algorithm.md`](./tencent-abr-algorithm.md) 为准；
-> 下表只给测试用例，不描述完整规则。
-
 | 编号 | 测试点 | 预期结果 |
 | --- | --- | --- |
-| P0-07 | auto 模式下弱网 | 带宽持续低时自动降级 |
-| P0-08 | auto 模式下网络恢复 | 一次测速满足升级阈值后可升级 |
-| P1-04 | high 档网络降到 1200 kbps 以下 | 连续低带宽后从 1080P 降级 |
-| P1-05 | standard 档网络降到 500 kbps 以下 | 连续低带宽后降到 360P |
-| P1-06 | economic 档网络降到 250 kbps 以下 | 连续低带宽后降到 audio |
+| P0-07 | 让 WebRTC 连续低帧率或冻结 | 逐档降级。超过 5 秒的重度卡顿可直接回 360p。 |
+| P0-08 | 恢复媒体质量并持续健康 25 秒 | 试升一个可用档位，确认播放稳定后保留。 |
+| P1-04 | 试升后让新档卡顿 | 回到试升前档位，并进入退避。 |
+| P1-05 | 切换出入后台或 ICE 路径发生变化 | 重新累计样本。 |
+| P1-06 | 360p 持续不稳定 | 降到纯音频。 |
 
-建议观察 Console 日志：
-
-```text
-[BW] Available bandwidth probe result: ...
-[ABR] Downgrade probe low ...
-[ABR] DOWNGRADE triggered ...
-[ABR] UPGRADE triggered ...
-```
+建议同时核对 [Tencent-ICE] 和 [ABR] 日志，分别测试 TCP 视频档和 UDP 低档。
 
 ### 6.4 audio 兜底
 
@@ -241,7 +204,7 @@ Site/View 联动：
 ## 9. 已知注意事项
 
 - WebRTC 切流是 hard switch，即销毁旧连接后重建新连接；视觉上通过冻结最后一帧降低黑屏感，不是 0ms 无缝切换。
-- auto 模式依赖浏览器侧测速和播放器统计，实测结果可能与真实 WebRTC 链路存在差异。
+- 腾讯自动档依赖浏览器提供的 WebRTC 接收统计。
 - 如现场 multipusher 未推某一档流，手动选择该档会播放失败或触发回退。
 - 当前管理后台不提供远程控制 multipusher 的能力。
 
@@ -252,6 +215,6 @@ Site/View 联动：
 - 播放器 URL。
 - Site name、View name、quality 选择。
 - 浏览器和系统版本。
-- Console 日志，尤其是 `[Player]`、`[ABR]`、`[BW]`、`[Player Error]`。
+- Console 日志，尤其是 `[Player]`、`[ABR]`、`[Tencent-ICE]`、`[Player Error]`。
 - 是否正在推对应 5 档流。
 - 复现时网络环境，例如 Wi-Fi、4G、弱网工具限速参数。
