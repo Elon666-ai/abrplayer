@@ -19,7 +19,7 @@ function transportPolicy(search = '', storage = new Map()) {
     return runInNewContext(`
         ${heightConstant}
         ${readSection('function requestedInitialHeight(', '// Picks the codec from local decode capability')}
-        ({ iceTransportForQuality, resolveSessionIceTransport, qualityHeight, withInitialHeight, rememberedAutoHeight, withPlatformStartupHeight });
+        ({ iceTransportForQuality, resolveSessionIceTransport, qualityHeight, withInitialHeight, withPlatformStartupHeight });
     `, {
         URL, URLSearchParams,
         console: { log() {}, warn() {} },
@@ -120,19 +120,16 @@ test('crossing the 720p boundary changes transport in either direction', () => {
     assert.deepEqual(attempts, [['tcp', 720], ['udp', 360], ['tcp', 720]]);
 });
 
-test('platform Auto starts between 720p and 1080p without capping manual quality', () => {
+test('platform Auto defaults to 1080p without capping manual quality', () => {
     const url = 'https://edge.example/app/main/whep?txTime=1';
-    const policy = transportPolicy();
+    const storage = new Map([['pplayer.abrHeight.v1:/app/main/whep', '720']]);
+    const policy = transportPolicy('', storage);
     const height = (p, target = url, quality = 'auto') => {
         const startup = p.withPlatformStartupHeight(target, quality);
         assert.equal(new URL(startup).searchParams.get('txTime'), '1');
         return Number(new URL(startup).searchParams.get('initialHeight'));
     };
-    assert.equal(height(policy), 720);
-    for (const [remembered, expected] of [[360, 720], [900, 900], [1440, 1080]]) {
-        policy.rememberedAutoHeight(url, remembered);
-        assert.equal(height(policy), expected);
-    }
+    assert.equal(height(policy), 1080);
     assert.equal(height(transportPolicy('?initialHeight=1440')), 1080);
     assert.equal(height(transportPolicy('?initialHeight=1440'), `${url}&initialHeight=360`), 720);
     assert.equal(height(policy, url, '360p'), 360);
@@ -157,16 +154,6 @@ test('transport trials and unconnected peers are left alone', () => {
     assert.deepEqual(attempts, []);
 });
 
-test('remembered auto quality is scoped to the stream, not its signed URL', () => {
-    const policy = transportPolicy();
-    const url = 'https://edge.example/app/stream/h264/whep?txTime=1';
-    assert.equal(policy.rememberedAutoHeight(url), 0);
-    policy.rememberedAutoHeight(url, 360);
-    const height = policy.rememberedAutoHeight(url.replace('=1', '=2'));
-    assert.equal(height, 360);
-    assert.equal(policy.resolveSessionIceTransport({}, policy.withInitialHeight(url, height)), 'udp');
-    assert.equal(policy.rememberedAutoHeight(url.replace('/stream/', '/other/')), 0);
-});
 
 test('audio-only moves from TCP to UDP and shares UDP with low video', () => {
     const { pick, attempts } = switchPolicy();

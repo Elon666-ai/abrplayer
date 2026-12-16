@@ -1002,11 +1002,8 @@ function previewGridStreamForQuality(quality) {
   return streamForQualityLevel(quality);
 }
 
-function pickInitialAutoStream(preferredQuality = savedAbrStartQuality()) {
-  const standard = getPreferredStreamForQuality('standard');
-  const high = ABRState.lowPowerMode && CONFIG.LOW_POWER_MAX_QUALITY === 'standard'
-    ? null : getPreferredStreamForQuality('high');
-  return preferredQuality === 'high' ? high || standard : standard || high;
+function pickInitialAutoStream() {
+  return getPreferredStreamForQuality('high');
 }
 
 let autoPreviewRequestId = 0;
@@ -1217,17 +1214,16 @@ async function startSiteAbr(siteName) {
   autoSelectActive = true;
   setCookie('phil_quality_choice', 'auto', 1);
 
-  const restartQuality = savedAbrStartQuality();
-  const pick = pickInitialAutoStream(restartQuality);
+  const pick = pickInitialAutoStream();
   if (!pick) {
-    notifyPlayFailure({ reason: 'no-url', message: 'no eligible 720p or 1080p auto start stream' });
+    notifyPlayFailure({ reason: 'no-url', message: 'no 1080p auto start stream' });
     return;
   }
 
   ABRState.currentStream = pick;
   syncStreamSelectValue(pick);
   syncViewSelectValue(viewNameFromStream(pick));
-  console.log(`[Init] selected site=${pageSiteName}, view=${pageViewName}, quality=auto, restartQuality=${restartQuality || 'default(720p)'}, stream=${pick}`);
+  console.log(`[Init] selected site=${pageSiteName}, view=${pageViewName}, quality=auto, startupQuality=1080p, stream=${pick}`);
   const playbackStream = typeof getPlaybackStreamForRequest === 'function'
       ? getPlaybackStreamForRequest(pick)
       : pick;

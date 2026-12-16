@@ -1,9 +1,10 @@
 const CONFIG = {
   DEBUG: new URLSearchParams(window.location?.search).getAll('debug').includes('verbose'),
-  SCRIPT_VERSION: 'v1.5.34',
+  SCRIPT_VERSION: 'v1.5.36',
   MONITOR_INTERVAL_MS: 2000,
   ABR_LOG_INTERVAL_MS: 60000,
   MEDIA_SAMPLE_MAX_MS: 3000,
+  MEDIA_STARTUP_OBSERVATION_MS: 60000,
   MEDIA_SETTLE_MS: 4000,
   MEDIA_DOWNGRADE_MS: 3000,
   MEDIA_UPGRADE_HEALTHY_MS: 25000,
@@ -218,6 +219,7 @@ const ABRState = {
   lastMonitorTickAt: 0,
   resumeSeq: 0,
   resumeGraceUntil: 0,
+  startupObservationUntil: 0,
   resumeRebuildAt: 0
 };
 
@@ -258,23 +260,6 @@ function getPreferredStreamForQuality(qualityKey, options = {}) {
 
     const stream = STREAM_LADDER.find(s => getQualityKey(s) === qualityKey && s.online);
     return stream ? stream.name : null;
-}
-
-// Remember successful Auto playback. Cold starts stay between 720p and 1080p.
-const ABR_RESTART_QUALITY_COOKIE = 'phil_abr_restart_quality';
-
-function rememberAbrPlaybackQuality(streamName) {
-    const key = getQualityKey(getStreamProfile(streamName));
-    if (!QUALITY_ORDER.includes(key)) return;
-    setCookie(ABR_RESTART_QUALITY_COOKIE, key, 30);
-}
-
-function savedAbrStartQuality() {
-    const raw = (getCookie(ABR_RESTART_QUALITY_COOKIE) || '').trim().toLowerCase();
-    const key = getQualityKey(raw);
-    if (key === 'economic' || key === 'bottom') return 'standard';
-    if (key === 'original') return 'high';
-    return QUALITY_ORDER.includes(key) ? key : null;
 }
 
 function getPreviousQualityStreamName(profileOrIndex) {
@@ -859,6 +844,7 @@ function downgradeForHeavyLag(stalledMs, detail) {
     const player = tcplayer;
     if (!autoSelectActive || ABRState.isSwitching || ABRState.userPaused) return false;
     if (!player || !ABRState.currentStreamHasPlayed || player.__abrMediaStallHandled) return false;
+    if (Date.now() < ABRState.startupObservationUntil) return false;
     if (stalledMs <= CONFIG.STALL_THRESHOLD_MS) return false;
     if (isAudioOnlyStream(ABRState.currentStream, currentWebrtcUrl)) return false;
     if (!isPageVisible()) return false;
@@ -1568,6 +1554,8 @@ function observeTencentMediaQuality(player, sample) {
     const networkPressure = highRtt || udpLoss || tcpDelay;
     state.settledMs += elapsed;
     if (state.settledMs < CONFIG.MEDIA_SETTLE_MS) return;
+    const decisionMs = Math.min(elapsed, Date.now() - ABRState.startupObservationUntil);
+    if (decisionMs <= 0) return;
 
     const decoded = mediaCounterDelta(video, previous.video, 'framesDecoded');
     const arrivals = mediaCounterDelta(video, previous.video, 'framesReceived');
@@ -1588,8 +1576,8 @@ function observeTencentMediaQuality(player, sample) {
     const healthy = !networkPressure && (audioOnly ? audioProgress :
         decodedFps !== null && decodedFps >= threshold && !froze &&
         (!Number.isFinite(fps) || fps >= threshold) && audioSamples !== 0);
-    state.badMs = bad ? state.badMs + elapsed : 0;
-    state.healthyMs = healthy ? state.healthyMs + elapsed : 0;
+    state.badMs = bad ? state.badMs + decisionMs : 0;
+    state.healthyMs = healthy ? state.healthyMs + decisionMs : 0;
 
     const details = `transport=${protocol || '-'} fps=${decodedFps?.toFixed(1) ?? '-'} ` +
         `rtpLoss=${lost ?? '-'} jitterDelayMs=${delay === null ? '-' : Math.round(delay * 1000)} ` +
@@ -1609,7 +1597,6 @@ function observeTencentMediaQuality(player, sample) {
             state.trialHealthyMs >= CONFIG.UPGRADE_PROBATION_HEALTHY_MS) {
             ABRState.lastUpgradeFromStream = null;
             ABRState.upgradeFailureCount = 0;
-            rememberAbrPlaybackQuality(ABRState.currentStream);
             console.log(`[ABR] WebRTC upgrade confirmed: ${ABRState.currentStream} (${details})`);
         } else if (state.trialMs >= CONFIG.UPGRADE_PROBATION_LIMIT_MS) {
             performDowngrade(`WebRTC upgrade did not stabilize (${details})`);
@@ -1812,6 +1799,7 @@ function attachPlayer(options) {
   playerGeneration += 1;
   if (!options.abrSwitch) {
     ABRState.lastUpgradeFromStream = null;
+      ABRState.startupObservationUntil = options.initialStart && autoSelectActive ? Infinity : 0;
     resetUpgradeFailureState();
   }
   // Idempotent; main.js also calls this at startup. It is here so a standalone
@@ -2034,6 +2022,9 @@ function attachPlayer(options) {
         } else if (evt === 'waiting') {
           beginTencentBuffering(player);
         } else if (evt === 'playing') {
+          if (ABRState.startupObservationUntil === Infinity) {
+              ABRState.startupObservationUntil = Date.now() + CONFIG.MEDIA_STARTUP_OBSERVATION_MS;
+          }
           cancelIosVideoResume(player);
           if (finishTencentBuffering(player) || tcplayer !== player) return;
           clearAutoplayBlockedState(player);
@@ -2094,12 +2085,7 @@ function attachPlayer(options) {
           }
           startPlayTimeLast = new Date();
           
-          if (tcplayer === player) {
-              startPlayDurationReporting(options.source);
-              if (autoSelectActive && !ABRState.currentStreamHasPlayed && !shouldRollbackUpgrade()) {
-                  rememberAbrPlaybackQuality(ABRState.currentStream);
-              }
-          }
+          if (tcplayer === player) startPlayDurationReporting(options.source);
 
           ABRState.isSwitching = false;
           // The rung painted: a later error is a real degradation, not a failed

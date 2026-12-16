@@ -2091,7 +2091,7 @@ function maybeApplyInitialHeight(whepUrl) {
         return w || h;
     };
     const currentShort = shortSide(current);
-    const initialHeight = requestedInitialHeight(new URL(whepUrl, window.location.href).searchParams) || 720;
+    const initialHeight = requestedInitialHeight(new URL(whepUrl, window.location.href).searchParams) || 1080;
     if (currentShort > 0 && currentShort <= initialHeight) {
         initialHeightApplied = true;
         return;
@@ -2764,17 +2764,6 @@ function qualityHeight(quality) {
     return match ? requestedInitialHeight(new URLSearchParams({ initialHeight: match[1] })) : 0;
 }
 
-function rememberedAutoHeight(url, height) {
-    try {
-        const path = new URL(url).pathname;
-        const key = `pplayer.abrHeight.v1:${path}`;
-        if (height > 0) localStorage.setItem(key, String(height));
-        return qualityHeight(localStorage.getItem(key));
-    } catch {
-        return 0;
-    }
-}
-
 // Platform transport is bound to the requested layer, including on reconnect.
 function resolveSessionIceTransport(opts, url) {
     const fromQuality = iceTransportForQuality(opts?.quality);
@@ -2786,10 +2775,10 @@ function resolveSessionIceTransport(opts, url) {
         } catch {}
     }
     if (!height) height = requestedInitialHeight(new URLSearchParams(window.location.search));
-    // Auto playback starts at the normal 720p rung. Keep its startup
-    // transport aligned with the same 720p-and-above TCP policy used by
-    // later ABR switches instead of racing UDP first.
-    if (!height) height = ICE_TCP_MIN_HEIGHT;
+    // Auto playback defaults to the 1080p rung. Keep its startup transport
+    // aligned with the same 720p-and-above TCP policy used by later ABR
+    // switches instead of racing UDP first.
+    if (!height) height = 1080;
     return iceTransportForLayerHeight(height);
 }
 
@@ -2813,7 +2802,7 @@ function withPlatformStartupHeight(url, quality) {
     if (manualHeight) return withInitialHeight(url, manualHeight);
 
     const requestedHeight = requestedInitialHeight(new URL(url).searchParams) ||
-        requestedInitialHeight(new URLSearchParams(window.location.search)) || rememberedAutoHeight(url) || 720;
+        requestedInitialHeight(new URLSearchParams(window.location.search)) || 1080;
     return withInitialHeight(url, Math.max(720, Math.min(1080, requestedHeight)));
 }
 
@@ -4943,14 +4932,6 @@ async function updateStats() {
         let downgradeReason = '';
         if (abrPhase === 'evaluated') {
             const abrDecision = abrEngine.update(abrSample);
-            if (!abrDecision && !abrSample.paused && abrEngine.isAutoMode && !abrEngine.upgradeTrial &&
-                abrEngine.pendingTrackId === null && abrEngine.goodMediaStreak >= 5 && reader?.conf.platform) {
-                const height = abrEngine.trackShortSide(abrEngine.currentTrackId);
-                if (height > 0 && reader.rememberedHeight !== height) {
-                    rememberedAutoHeight(reader.conf.url, height);
-                    reader.rememberedHeight = height;
-                }
-            }
             if (abrDecision && abrDecision.targetTrackId !== undefined &&
                 abrDecision.targetTrackId !== null &&
                 abrEngine.isAutoMode) {
@@ -6766,7 +6747,7 @@ __modules["/abr-engine.mjs"] = function (module, exports, __require) {
 // Client-side ABR. After stable playback, try the next video layer on
 // the existing WebRTC session and keep it if media stays healthy.
 const ABR_CFG = {
-    WARMUP_MS: 4000,
+    WARMUP_MS: 60000,
     LAYER_SETTLE_MS: 4000,
     PENDING_TIMEOUT_MS: 8000,
 

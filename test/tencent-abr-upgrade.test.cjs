@@ -89,22 +89,17 @@ function useMediaStats(run) {
   `);
 }
 
-test('Tencent Auto clamps remembered quality to 720p to 1080p', () => {
+test('Tencent Auto always requests 1080p at startup, including with an old quality cookie', () => {
   const run = loadAbr();
-  assert.equal(run("document.cookie = 'phil_abr_restart_quality=economic'; pickInitialAutoStream(savedAbrStartQuality())"), 'demo1-fwv_standard');
-  run("rememberAbrPlaybackQuality('demo1-fwv_audio')");
-  assert.match(run('document.cookie'), /phil_abr_restart_quality=bottom/);
-  assert.equal(run('pickInitialAutoStream(savedAbrStartQuality())'), 'demo1-fwv_standard');
-  run("rememberAbrPlaybackQuality('demo1-fwv_high')");
-  assert.equal(run('pickInitialAutoStream(savedAbrStartQuality())'), 'demo1-fwv_high');
-  run("rememberAbrPlaybackQuality('demo1-fwv')");
-  assert.equal(run('pickInitialAutoStream(savedAbrStartQuality())'), 'demo1-fwv_high');
-  assert.equal(run('ABRState.lowPowerMode = true; pickInitialAutoStream(savedAbrStartQuality())'), 'demo1-fwv_standard');
+  for (const previous of ['', 'economic', 'bottom', 'standard', 'high', 'original']) {
+    run(`document.cookie = 'phil_abr_restart_quality=${previous}'`);
+    assert.equal(run('pickInitialAutoStream()'), 'demo1-fwv_high');
+  }
 });
 
-test('Tencent Auto does not start outside its quality range when both startup rungs are missing', () => {
+test('Tencent Auto does not substitute a different startup rung when 1080p is unavailable', () => {
   const run = loadAbr();
-  run("setStreamLadder('demo1-fwv', { original: 'demo1-fwv', economic: 'demo1-fwv_economic' })");
+  run("setStreamLadder('demo1-fwv', { original: 'demo1-fwv', standard: 'demo1-fwv_standard' })");
   assert.equal(run('pickInitialAutoStream()'), null);
 });
 
@@ -136,6 +131,22 @@ test('healthy WebRTC playback tries the next distinct source and confirms it on 
   assert.equal(run('ABRState.lastUpgradeFromStream'), 'demo1-fwv_standard');
   await run('feed(1)');
   assert.equal(run('ABRState.lastUpgradeFromStream'), null);
+});
+
+test('the Tencent startup window holds the initial rung until 60 seconds have passed', async () => {
+  const run = loadAbr();
+  useMediaStats(run);
+  run(`
+    window.__abrLevelUrls.economic = 'webrtc://video.example/live/demo1-fwv_economic';
+    ABRState.startupObservationUntil = clock + CONFIG.MEDIA_STARTUP_OBSERVATION_MS;
+  `);
+  await run('feed(59, 18)');
+  assert.equal(run("downgradeForHeavyLag(6000, 'buffering')"), false);
+  await run('feed(3, 18)');
+  assert.equal(run('attached.length'), 0);
+  await run('feed(1, 18)');
+  await new Promise(setImmediate);
+  assert.equal(run('ABRState.currentStream'), 'demo1-fwv_economic');
 });
 
 test('persistent TCP playback degradation with zero RTP loss drops one rung', async () => {
