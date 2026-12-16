@@ -61,7 +61,7 @@ test('HLS uses native support when available and releases the media URL on stop'
 });
 
 function loadPlayer(t) {
-  t.mock.timers.enable({ apis: ['Date', 'setInterval'] });
+  t.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'] });
   const posts = [];
   const logs = [];
   const players = [];
@@ -80,6 +80,8 @@ function loadPlayer(t) {
     URLSearchParams,
     setInterval,
     clearInterval,
+    setTimeout,
+    clearTimeout,
     TCPlayer: class {
       constructor(_id, config) {
         this.config = config;
@@ -143,6 +145,50 @@ function loadPlayer(t) {
     tick: milliseconds => t.mock.timers.tick(milliseconds)
   };
 }
+
+test('Tencent rebuilds the same rung if packets arrive after foregrounding but few frames make it to the screen', async t => {
+  const player = loadPlayer(t);
+  await player.attach(high);
+  player.tick(20000);
+  player.run(`
+    autoSelectActive = true;
+    let total = 300;
+    let dropped = 0;
+    const video = { getVideoPlaybackQuality: () => ({ totalVideoFrames: total, droppedVideoFrames: dropped }) };
+    getActiveVideoElement = () => video;
+    let resumed;
+    safeSwitchToStream = (stream, reason) => { resumed = [stream, reason].join(':'); };
+    handlePageResume('visibilitychange', 10000);
+  `);
+  player.tick(1500);
+  player.run(`
+    tcplayer.__abrLastVideoFrames += 120;
+    total += 120;
+    dropped += 114;
+  `);
+  player.tick(4000);
+  assert.equal(player.run('resumed'), 'demo1-fwh_high:resume');
+});
+
+test('Tencent keeps the current connection after foregrounding if frames are displayed again', async t => {
+  const player = loadPlayer(t);
+  await player.attach(high);
+  player.tick(20000);
+  player.run(`
+    autoSelectActive = true;
+    let total = 300;
+    const video = { getVideoPlaybackQuality: () => ({ totalVideoFrames: total, droppedVideoFrames: 0 }) };
+    getActiveVideoElement = () => video;
+    let rebuilt = false;
+    safeSwitchToStream = () => { rebuilt = true; };
+    handlePageResume('visibilitychange', 10000);
+  `);
+  player.tick(1500);
+  player.run('total += 120');
+  player.tick(4000);
+  assert.equal(player.run('rebuilt'), false);
+  assert.ok(player.logs.some(message => message.includes('displayed delta=120')));
+});
 
 test('Tencent video-only diagnostic negotiates without audio and keeps native presentation', async t => {
   const player = loadPlayer(t);
@@ -310,6 +356,7 @@ test('Tencent reports and logs a 2000 ms stall once across SDK and media events'
   await player.run(`
     let decodedFrames = 0;
     let receivedFrames = 0;
+    let iceProtocol = 'udp';
     const peerConnection = { getStats: async () => new Map([
       ['v', { id: 'v', type: 'inbound-rtp', kind: 'video', codecId: 'avc', transportId: 'dtls',
         timestamp: Date.now(), framesReceived: receivedFrames, framesDecoded: decodedFrames,
@@ -322,8 +369,11 @@ test('Tencent reports and logs a 2000 ms stall once across SDK and media events'
       ['avc', { type: 'codec', mimeType: 'video/H264' }],
       ['opus', { type: 'codec', mimeType: 'audio/opus' }],
       ['dtls', { type: 'transport', selectedCandidatePairId: 'active' }],
-      ['active', { type: 'candidate-pair', state: 'succeeded', currentRoundTripTime: 0.049 }],
-      ['backup', { type: 'candidate-pair', state: 'succeeded', nominated: true, currentRoundTripTime: 0.003 }],
+      ['active', { type: 'candidate-pair', state: 'succeeded', remoteCandidateId: 'remote',
+        currentRoundTripTime: 0.049 }],
+      ['backup', { type: 'candidate-pair', state: 'succeeded', nominated: true,
+        currentRoundTripTime: 0.003 }],
+      ['remote', { type: 'remote-candidate', protocol: iceProtocol }],
     ]) };
     tcplayer.tech_ = { webrtcProvider: { webrtcPlayer: { webrtcConnection: { peerConnection } } } };
     onPlayStats({ video: { bitrate: 700000 }, audio: { bitrate: 56000 } }, tcplayer);
@@ -332,6 +382,9 @@ test('Tencent reports and logs a 2000 ms stall once across SDK and media events'
   for (const value of ['H264', 'opus', '1280x720', '700 kbps', '56 kbps', '3.0 ms', '49.0 ms', 'N/A']) {
     assert.ok(panel.includes(`class="stat-val">${value}</span>`), value);
   }
+  assert.ok(panel.includes('ICE-connection:</span><span class="stat-val">UDP</span>'));
+  await player.run(`iceProtocol = 'tcp'; onPlayStats({}, tcplayer);`);
+  assert.ok(player.run('panel').includes('ICE-connection:</span><span class="stat-val">TCP</span>'));
   const sample = async frames => {
     player.tick(1000);
     await player.run(`receivedFrames += 30; decodedFrames += ${frames}; onPlayStats({}, tcplayer);`);
@@ -401,6 +454,7 @@ for (const protocol of ['http-flv', 'hls']) {
     player.run("video.dispatchEvent(new Event('playing'));");
     for (let i = 0; i < 3; i++) sample(24);
     assert.equal(player.run('lastPlayStats.stallCount'), 0);
+    assert.equal(player.run('lastPlayStats.iceConnection'), 'TCP');
     for (let i = 0; i < 3; i++) sample(30, 12);
     assert.equal(player.run('lastPlayStats.stallCount'), 1);
     player.run("video.dispatchEvent(new Event('waiting'));");
@@ -415,6 +469,24 @@ for (const protocol of ['http-flv', 'hls']) {
     assert.deepEqual(player.posts.filter(({ path }) => path === '/api/stat/lag').map(({ body }) => body.lagDuration), [2000]);
   });
 }
+
+test('stats panel renders ICE-connection TCP for FLV/HLS and WebRTC pair protocols', () => {
+  const main = readFileSync(join(__dirname, '../abrplayer/js/v3/main.js'), 'utf8');
+  let panel = '';
+  const context = vm.createContext({
+    $: () => ({ html: value => { panel = value; } }),
+  });
+  vm.runInContext(
+    main.slice(main.indexOf('function renderPlayStats('), main.indexOf("$('#snapshotPlay')")),
+    context,
+  );
+  context.renderPlayStats({ connectionType: 'edge-node', iceConnection: 'TCP', stallCount: 0 });
+  assert.ok(panel.includes('ICE-connection:</span><span class="stat-val">TCP</span>'));
+  context.renderPlayStats({ connectionType: 'edge-node', iceConnection: 'UDP' });
+  assert.ok(panel.includes('ICE-connection:</span><span class="stat-val">UDP</span>'));
+  context.renderPlayStats({});
+  assert.ok(panel.includes('ICE-connection:</span><span class="stat-val">N/A</span>'));
+});
 
 const sdkDir = join(__dirname, '../abrplayer/js/ppcdn');
 

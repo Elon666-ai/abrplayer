@@ -31,6 +31,7 @@ window.WebRtcPresentation = (() => {
         let animation = null;
         let nextFrameAt = null;
         let lastTimestamp = null;
+        let presentedFrames = 0;
         let width = 0;
         let height = 0;
 
@@ -84,6 +85,7 @@ window.WebRtcPresentation = (() => {
                             canvas.height = frame.displayHeight;
                         }
                         context.drawImage(frame, 0, 0, canvas.width, canvas.height);
+                        presentedFrames++;
                         if (canvas.hidden) console.log('[RTC-Render] Software presentation active, target=30 FPS');
                         canvas.hidden = false;
                     } catch (error) {
@@ -171,7 +173,7 @@ window.WebRtcPresentation = (() => {
             video.addEventListener(event, sync, options);
         }
         document.addEventListener('visibilitychange', sync, options);
-        active = { video, canvas, sync, destroy };
+        active = { video, canvas, sync, destroy, getPresentedFrames: () => presentedFrames };
         sync();
     }
 
@@ -186,5 +188,9 @@ window.WebRtcPresentation = (() => {
         if (canvas && !canvas.hidden) return canvas.parentElement?.requestFullscreen?.();
     }
 
-    return { attach, detach, fullscreen };
+    function getPresentedFrames(video) {
+        if (active && active.video === video && !active.canvas.hidden) return active.getPresentedFrames();
+    }
+
+    return { attach, detach, fullscreen, getPresentedFrames };
 })();

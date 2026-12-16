@@ -502,7 +502,6 @@ const TCP_FALLBACK_MIN_INCOMING_BPS = 2_500_000;
 // the existing WHEP session over the edge's TCP listener.
 const MEDIA_RTT_TCP_RECONNECT_MS = 2000;
 const MEDIA_RTT_TCP_CONFIRMATIONS = 2;
-const LOW_LAYER_TCP_RECONNECT_MS = 120_000;
 const TOKEN_CACHE_MARGIN_MS = 30000;
 const viewerTokenCache = new Map();
 let natProbeGraceMs = DEFAULT_NAT_PROBE_GRACE_MS;
@@ -805,10 +804,7 @@ catchUpController.setEnabled(CATCHUP_ENABLED);
 // in a stuck state (see the 2026-09-16 incident notes), which no amount of
 // front-end buffering/catch-up tuning fixes since no decodable frame is
 // ever arriving in the first place.
-let abrDowngradeAt = 0;
 let mediaRttHighStreak = 0;
-let lowLayerUdpObservation = null;
-let highLayerUdpObservation = null;
 // If auto audio-only itself receives no audio, the session really is stuck
 // (the old StallWatchdog restart scenario); restart instead of leaving a
 // silent snapshot on screen forever.
@@ -816,19 +812,8 @@ let audioOnlyZeroKbpsTicks = 0;
 
 const stallWatchdog = new StallWatchdog({
     onStall: () => {
-        // A stall right after ABR deliberately stepped down is a weak link,
-        // not necessarily a stuck session: park on audio instead of tearing
-        // down and renegotiating (which reset ABR back to the top layer and
-        // repeated the cycle). A genuine stuck session with no ABR activity
-        // still gets the restart below.
-        const recentAbrDowngrade = performance.now() - abrDowngradeAt < 20000;
-        if (abrEngine.isAutoMode && abrEngine.audioTrackId !== null &&
-            abrEngine.currentTrackId !== abrEngine.audioTrackId &&
-            (recentAbrDowngrade || abrEngine.badMediaStreak > 0)) {
-            console.warn('[Watchdog] Video stalled after ABR downgrade - switching to audio-only');
-            showToast('Weak network, switching to audio...');
+        if (autoAbrHandlesStalls()) {
             stallWatchdog.reset();
-            switchMediaTrack(abrEngine.audioTrackId, ABR_REASON_AUTO_BANDWIDTH);
             return;
         }
         console.warn('[Watchdog] Video stalled (receiving data, 0 fps) - restarting stream');
@@ -1090,7 +1075,6 @@ let pendingQualityTarget = null;
 // known after the WHEP session exists. Resolved once per play() so reconnects
 // reuse the same transport.
 const ICE_TCP_MIN_HEIGHT = 720;
-let sessionIceTransport = null;
 // Last decoded MediaStream of the active path. Kept separately from
 // video.srcObject because a parked session pauses the element but must keep
 // the receiver/decoder warm for the next play.
@@ -1516,6 +1500,7 @@ function syncHeavyLagAudio() {
 
 function enterHeavyLagAudio(lagDuration) {
     if (heavyLagAudio || videoPaused || document.hidden || streamParked ||
+        (activePlaybackPathName === 'edge' && !abrEngine.isAutoMode) ||
         !video.srcObject || (!firstFrameDecoded && firstFrameAt === null)) return;
     const pc = playbackPeer();
     const sourcePeer = lastVideoPlaybackPeer || pc;
@@ -1541,7 +1526,12 @@ function enterHeavyLagAudio(lagDuration) {
     showToast('Weak network, switching to audio...');
 }
 
-function checkVideoFreeze(stalled) {
+function autoAbrHandlesStalls() {
+    return activePlaybackPathName === 'edge' && abrEngine.isAutoMode &&
+        abrEngine.videoTrackIds.length > 0 && controlClient?.ws?.readyState === WebSocket.OPEN;
+}
+
+function checkVideoFreeze(stalled, abrManaged = false) {
     if (videoPaused || video.paused || document.hidden || streamParked ||
         (!firstFrameDecoded && firstFrameAt === null) || !video.srcObject) {
         videoFreezeSince = null;
@@ -1555,7 +1545,7 @@ function checkVideoFreeze(stalled) {
     const now = Date.now();
     videoFreezeSince ??= now;
     const lagDuration = now - videoFreezeSince;
-    if (lagDuration > HEAVY_LAG_MS) {
+    if (lagDuration > HEAVY_LAG_MS && !abrManaged) {
         enterHeavyLagAudio(endPlaybackStall(now));
     }
 }
@@ -1910,7 +1900,6 @@ function enforceBatteryLayerCap() {
     if (capped === null || capped === current) return;
     const decision = abrEngine.issueSwitch(capped, 'battery_cap', performance.now());
     if (!decision) return;
-    abrDowngradeAt = performance.now();
     switchMediaTrack(capped, ABR_REASON_AUTO_BANDWIDTH);
 }
 
@@ -1943,7 +1932,7 @@ function completeAbrTelemetry(trackId) {
     }
 }
 
-function switchMediaTrack(trackId, reason, decision = null) {
+function switchMediaTrack(trackId, reason, decision = null, keepTransport = false) {
     if (!controlClient) return;
     const from = abrEngine.currentTrackId;
     const recordSwitch = (to) => {
@@ -1959,6 +1948,13 @@ function switchMediaTrack(trackId, reason, decision = null) {
         };
     };
     if (trackId === abrEngine.audioTrackId) {
+        if (!keepTransport && activePlaybackPathName === 'edge' && applyQualityIceTransport(trackId)) {
+            reader.pendingLayerAfterTransportSwitch = {
+                trackId, reason, decision, trial: null,
+                backoffUntil: abrEngine.upgradeBackoffUntil, backoffMs: abrEngine.upgradeBackoffMs,
+            };
+            return;
+        }
         recordSwitch(trackId);
         // Capture before the server pauses the video track and the element is
         // paused, while the last frame is still available.
@@ -1989,13 +1985,20 @@ function switchMediaTrack(trackId, reason, decision = null) {
             if (capped !== null) trackId = capped;
         }
     }
+    if (!keepTransport && activePlaybackPathName === 'edge' && applyQualityIceTransport(trackId)) {
+        reader.pendingLayerAfterTransportSwitch = {
+            trackId, reason, decision, trial: abrEngine.upgradeTrial,
+            backoffUntil: abrEngine.upgradeBackoffUntil, backoffMs: abrEngine.upgradeBackoffMs,
+        };
+        return;
+    }
     // Leaving audio-only for a video layer: the snapshot is no longer the
     // picture the player should show.
     hideAudioOnlyCover();
     const wasAudioOnly = abrEngine.currentTrackId === abrEngine.audioTrackId;
     leaveHeavyLagAudio();
     abrEngine.audioOnlyAuto = false;
-    if (trackId === abrEngine.currentTrackId && !videoPaused) {
+    if (trackId === abrEngine.currentTrackId && !videoPaused && decision?.reason !== 'upgrade_rollback') {
         console.log(`[Main] Ignore redundant layer switch: ${trackId} (${reason})`);
         return;
     }
@@ -2186,7 +2189,7 @@ video.addEventListener('waiting', () => {
     if (heavyLagTimer === null) {
         heavyLagTimer = setTimeout(() => {
             heavyLagTimer = null;
-            if (lagTracker.stalledSince === null) return;
+            if (lagTracker.stalledSince === null || autoAbrHandlesStalls()) return;
             const lagDuration = endPlaybackStall();
             if (lagDuration > HEAVY_LAG_MS) enterHeavyLagAudio(lagDuration);
         }, HEAVY_LAG_MS + 1);
@@ -2244,7 +2247,7 @@ video.addEventListener('playing', () => {
     if (lagTracker.count > previousCount) {
         console.log(`[Lag] Rebuffering: ${lagTracker.count} event(s), ${Math.round(lagTracker.durationMs)} ms total`);
     }
-    if (lagDuration > HEAVY_LAG_MS) enterHeavyLagAudio(lagDuration);
+    if (lagDuration > HEAVY_LAG_MS && !autoAbrHandlesStalls()) enterHeavyLagAudio(lagDuration);
 });
 
 video.addEventListener('pause', () => {
@@ -2253,6 +2256,7 @@ video.addEventListener('pause', () => {
     lagTracker.cancelStall();
     clearHeavyLagTimer();
     videoFreezeSince = null;
+    handleUnexpectedVideoPause();
 });
 
 // Keep the shared media element playing so audio continues in the background.
@@ -2279,6 +2283,222 @@ function showToast(text) {
         toast.style.opacity = '0';
         setTimeout(() => toast.remove(), 500);
     }, 3000);
+}
+
+// iOS Safari can pause an already-playing muted inline <video> when Low Power
+// Mode turns on. Keep the same WebRTC session and video element, and retry
+// play() automatically. If Safari still requires a gesture, the next touch or
+// key anywhere outside a control triggers the same retry.
+const AUTO_RESUME_RETRY_DELAYS_MS = [300, 1000, 2500, 5000];
+const AUTO_RESUME_INTENT_GUARD_MS = 1200;
+const AUTO_RESUME_VIDEO_GESTURE_MS = 700;
+const AUTO_RESUME_GESTURE_THROTTLE_MS = 300;
+const LIFECYCLE_RECOVERY_GRACE_MS = 2500;
+let autoResumeTimer = null;
+let autoResumeAttempts = 0;
+let autoResumePending = false;
+let autoResumeSuppressedUntil = 0;
+let autoResumeUserPaused = false;
+let autoResumeLastVideoGestureAt = 0;
+let autoResumeLastGestureAttemptAt = 0;
+let lifecycleProbeTimer = null;
+let lifecycleProbeToken = 0;
+let lastDecodedVideoAt = 0;
+
+function markIntentionalVideoPause() {
+    autoResumeSuppressedUntil = Date.now() + AUTO_RESUME_INTENT_GUARD_MS;
+    cancelAutoResume();
+    cancelLifecycleProbe();
+}
+
+function pauseVideoIntentionally() {
+    markIntentionalVideoPause();
+    video.pause();
+}
+
+function cancelAutoResume() {
+    if (autoResumeTimer !== null) {
+        clearTimeout(autoResumeTimer);
+        autoResumeTimer = null;
+    }
+    autoResumePending = false;
+    autoResumeAttempts = 0;
+}
+
+function isAudioOnlyPlayback() {
+    return !!(abrEngine && abrEngine.audioTrackId !== null &&
+        abrEngine.currentTrackId === abrEngine.audioTrackId);
+}
+
+function canResumeVisiblePlayback() {
+    if (!video || !video.srcObject || document.hidden || streamParked) return false;
+    if (videoPaused || heavyLagAudio || autoResumeUserPaused || isAudioOnlyPlayback()) return false;
+    if (Date.now() < autoResumeSuppressedUntil) return false;
+    if (!(reader || playbackRace || activePlaybackPath || currentMediaStream)) return false;
+    return true;
+}
+
+function shouldAutoResumePlayback() {
+    return canResumeVisiblePlayback() && video.paused === true;
+}
+
+function scheduleAutoResume(delay) {
+    if (!autoResumePending || autoResumeTimer !== null) return;
+    if (!shouldAutoResumePlayback()) return;
+    autoResumeTimer = setTimeout(() => {
+        autoResumeTimer = null;
+        attemptAutoResume();
+    }, Math.max(0, delay));
+}
+
+function attemptAutoResume(fromGesture = false) {
+    if (autoResumeTimer !== null) {
+        clearTimeout(autoResumeTimer);
+        autoResumeTimer = null;
+    }
+    if (!shouldAutoResumePlayback()) {
+        if (!video || !video.srcObject || !video.paused) cancelAutoResume();
+        return false;
+    }
+    autoResumePending = true;
+    autoResumeAttempts++;
+    const attempt = autoResumeAttempts;
+    let pending;
+    try {
+        pending = video.play();
+    } catch (err) {
+        pending = Promise.reject(err);
+    }
+    Promise.resolve(pending).then(() => {
+        if (!video.paused) {
+            console.log(`[Video] Playback resumed automatically (attempt ${attempt})`);
+            cancelAutoResume();
+        }
+    }).catch((err) => {
+        if (!shouldAutoResumePlayback()) return;
+        autoResumePending = true;
+        const reason = err && err.name ? err.name : String(err);
+        const delay = AUTO_RESUME_RETRY_DELAYS_MS[attempt - 1];
+        if (delay !== undefined) {
+            console.warn(`[Video] Automatic resume attempt ${attempt} blocked (${reason}); retrying in ${delay}ms`);
+            scheduleAutoResume(delay);
+        } else {
+            console.warn(`[Video] Automatic resume blocked (${reason}); waiting for a gesture or visibility change`);
+        }
+    });
+    return true;
+}
+
+function handleUnexpectedVideoPause() {
+    if (!video || !video.srcObject || document.hidden || streamParked) return;
+    if (videoPaused || heavyLagAudio || autoResumeUserPaused || isAudioOnlyPlayback()) return;
+    if (Date.now() < autoResumeSuppressedUntil) return;
+    if (autoResumeLastVideoGestureAt &&
+        Date.now() - autoResumeLastVideoGestureAt < AUTO_RESUME_VIDEO_GESTURE_MS) {
+        autoResumeUserPaused = true;
+        cancelAutoResume();
+        return;
+    }
+    autoResumePending = true;
+    autoResumeAttempts = 0;
+    console.log('[Video] Playback paused unexpectedly; trying to restore it');
+    attemptAutoResume();
+}
+
+function tryResumeAfterLifecycle() {
+    if (document.hidden || !shouldAutoResumePlayback()) return;
+    autoResumePending = true;
+    autoResumeAttempts = 0;
+    attemptAutoResume();
+}
+
+function cancelLifecycleProbe() {
+    lifecycleProbeToken++;
+    if (lifecycleProbeTimer !== null) {
+        clearTimeout(lifecycleProbeTimer);
+        lifecycleProbeTimer = null;
+    }
+}
+
+// iOS WebKit (Safari and Chrome) can leave a backgrounded WebRTC session
+// frozen after returning: the element is no longer paused, the peer may be
+// disconnected/closed, and no decoded frame ever arrives again. On return,
+// require fresh decoded-frame progress within a short grace period and fall
+// back to the same full restart the watchdog/Stop+Start uses when it never
+// arrives. A healthy background return keeps playing and is left untouched.
+function scheduleLifecycleRecovery() {
+    if (document.hidden || !canResumeVisiblePlayback()) return;
+    if (video.paused) tryResumeAfterLifecycle();
+    cancelLifecycleProbe();
+    const token = lifecycleProbeToken;
+    const startedAt = Date.now();
+    lifecycleProbeTimer = setTimeout(() => {
+        lifecycleProbeTimer = null;
+        if (token !== lifecycleProbeToken || document.hidden ||
+            !canResumeVisiblePlayback()) return;
+        // A play() that is still blocked awaiting a gesture is not a dead
+        // transport; let the auto-resume path wait for the next touch.
+        if (video.paused) return;
+        const pc = typeof playbackPeer === 'function' ? playbackPeer() : null;
+        const pcState = pc?.connectionState;
+        const pcDead = !pc || pcState === 'failed' ||
+            pcState === 'closed' || pcState === 'disconnected';
+        const decodedSinceVisible = lastDecodedVideoAt > startedAt;
+        if (pcDead || !decodedSinceVisible) {
+            console.warn(`[Lifecycle] Playback did not recover after returning ` +
+                `(connection=${pcState || 'none'}, decoded=${decodedSinceVisible}); restarting stream`);
+            showToast('Reconnecting...');
+            startStream(lastStartManual);
+        }
+    }, LIFECYCLE_RECOVERY_GRACE_MS);
+}
+
+function ensurePlaybackNotPaused() {
+    if (autoResumePending || autoResumeTimer !== null) return;
+    if (!shouldAutoResumePlayback()) return;
+    autoResumePending = true;
+    autoResumeAttempts = 0;
+    attemptAutoResume();
+}
+
+function onAutoResumeGesture(event) {
+    if (!autoResumePending || !video || !video.paused || document.hidden) return;
+    if (Date.now() - autoResumeLastGestureAttemptAt < AUTO_RESUME_GESTURE_THROTTLE_MS) return;
+    if (event && event.target && typeof event.target.closest === 'function' &&
+        event.target.closest('button, input, select, textarea, a, option, [role="button"]')) return;
+    if (!shouldAutoResumePlayback()) return;
+    autoResumeLastGestureAttemptAt = Date.now();
+    autoResumeAttempts = 0;
+    attemptAutoResume(true);
+}
+
+if (video) {
+    const markVideoGesture = () => { autoResumeLastVideoGestureAt = Date.now(); };
+    ['pointerdown', 'touchstart', 'mousedown', 'keydown'].forEach((name) => {
+        video.addEventListener(name, markVideoGesture, true);
+    });
+    const onPlaybackStarted = () => {
+        autoResumeUserPaused = false;
+        autoResumeSuppressedUntil = 0;
+        cancelAutoResume();
+    };
+    video.addEventListener('play', onPlaybackStarted);
+    video.addEventListener('playing', onPlaybackStarted);
+    ['touchend', 'click', 'keydown'].forEach((name) => {
+        document.addEventListener(name, onAutoResumeGesture, true);
+    });
+    const onLifecycleVisible = () => {
+        if (document.hidden) {
+            cancelLifecycleProbe();
+            return;
+        }
+        scheduleLifecycleRecovery();
+    };
+    document.addEventListener('visibilitychange', onLifecycleVisible);
+    if (typeof window !== 'undefined' && window.addEventListener) {
+        window.addEventListener('pageshow', onLifecycleVisible);
+        window.addEventListener('focus', onLifecycleVisible);
+    }
 }
 
 document.getElementById('startPlay') || document.getElementById('startBtn').addEventListener('click', () => {
@@ -2468,8 +2688,6 @@ recordBtn.onclick = () => {
 
 function applyLayerSelection(val) {
     if (val === "auto") {
-        sessionIceTransport = null;
-        highLayerUdpObservation = null;
         abrEngine.setAutoMode(true);
         if (videoPaused || abrEngine.currentTrackId === abrEngine.audioTrackId) {
             const lowestVideo = abrEngine.videoTrackIds[0];
@@ -2482,7 +2700,6 @@ function applyLayerSelection(val) {
         const trackId = parseInt(val);
         if (!isNaN(trackId) && controlClient) {
             console.log(`[UI] Manual select track: ${trackId}`);
-            applyQualityIceTransport(trackId);
             // Tell the engine this was a manual switch so it updates its internal state
             abrEngine.notifyManualSwitch(trackId);
             switchMediaTrack(trackId, 'manual_user');
@@ -2538,19 +2755,28 @@ function iceTransportForLayerHeight(height) {
 }
 
 function iceTransportForQuality(quality) {
-    const raw = String(quality ?? '').trim();
-    if (!raw || /^(auto|abr|-1)$/i.test(raw)) return null;
-    const match = /^(\d{3,4})\s*p?$/i.exec(raw);
-    return match ? iceTransportForLayerHeight(Number(match[1])) : null;
+    return iceTransportForLayerHeight(qualityHeight(quality));
 }
 
-// An explicit iceTransport wins; otherwise the pinned layer label (the page
-// passes the ppcdn quality <option> text through play()) or the initialHeight
-// override picks the transport. Nothing requested leaves the SDK's own
-// adaptive UDP/TCP selection untouched.
+function qualityHeight(quality) {
+    const raw = String(quality ?? '').trim();
+    const match = /^(\d{3,4})\s*p?$/i.exec(raw);
+    return match ? requestedInitialHeight(new URLSearchParams({ initialHeight: match[1] })) : 0;
+}
+
+function rememberedAutoHeight(url, height) {
+    try {
+        const path = new URL(url).pathname;
+        const key = `pplayer.abrHeight.v1:${path}`;
+        if (height > 0) localStorage.setItem(key, String(height));
+        return qualityHeight(localStorage.getItem(key));
+    } catch {
+        return 0;
+    }
+}
+
+// Platform transport is bound to the requested layer, including on reconnect.
 function resolveSessionIceTransport(opts, url) {
-    const explicit = String(opts?.iceTransport || '').trim().toLowerCase();
-    if (explicit === 'tcp' || explicit === 'udp') return explicit;
     const fromQuality = iceTransportForQuality(opts?.quality);
     if (fromQuality) return fromQuality;
     let height = 0;
@@ -2560,22 +2786,35 @@ function resolveSessionIceTransport(opts, url) {
         } catch {}
     }
     if (!height) height = requestedInitialHeight(new URLSearchParams(window.location.search));
+    // Auto playback starts at the normal 720p rung. Keep its startup
+    // transport aligned with the same 720p-and-above TCP policy used by
+    // later ABR switches instead of racing UDP first.
+    if (!height) height = ICE_TCP_MIN_HEIGHT;
     return iceTransportForLayerHeight(height);
 }
 
 // An explicit playback setting may select a starting layer before ICE
 // establishes a usable path. Otherwise use the edge's startup policy.
-function withInitialHeight(url) {
-    const height = requestedInitialHeight(new URLSearchParams(window.location.search));
+function withInitialHeight(url, preferredHeight = 0) {
+    const height = preferredHeight || requestedInitialHeight(new URLSearchParams(window.location.search));
     if (!height) return url;
     try {
         const parsed = new URL(url);
-        if (parsed.searchParams.has('initialHeight')) return url;
+        if (!preferredHeight && parsed.searchParams.has('initialHeight')) return url;
         parsed.searchParams.set('initialHeight', String(height));
         return parsed.toString();
     } catch (e) {
         return url;
     }
+}
+
+function withPlatformStartupHeight(url, quality) {
+    const manualHeight = qualityHeight(quality);
+    if (manualHeight) return withInitialHeight(url, manualHeight);
+
+    const requestedHeight = requestedInitialHeight(new URL(url).searchParams) ||
+        requestedInitialHeight(new URLSearchParams(window.location.search)) || rememberedAutoHeight(url) || 720;
+    return withInitialHeight(url, Math.max(720, Math.min(1080, requestedHeight)));
 }
 
 // Picks the codec from local decode capability (codec-capability.mjs) and
@@ -2630,13 +2869,11 @@ async function handleEdgeAuthRejected(generation, err, platform) {
 // Custom WHEP and cached edges keep the single-reader path.
 function negotiateAndConnect(generation, url, codecType, platform) {
     edgeTransportRace?.cancel();
-    url = withInitialHeight(url);
+    url = platform ? withPlatformStartupHeight(url, sdkLastPlayOptions?.quality) : withInitialHeight(url);
     updatePlaybackCodecStatus(codecType);
     const trace = startupTrace;
     const rememberedTransport = platform && readRememberedIceTransport(url);
-    // A pinned high layer skips the race and connects straight over TCP; a
-    // pinned lower layer connects over UDP. Auto keeps the RTT race.
-    const requestedTransport = platform ? sessionIceTransport : null;
+    const requestedTransport = platform ? resolveSessionIceTransport(sdkLastPlayOptions, url) : null;
     if (requestedTransport) {
         console.log(`[ICE] requested transport=${requestedTransport} (quality) stream=${manualStream?.streamName || '-'}`);
     }
@@ -2674,9 +2911,47 @@ function negotiateAndConnect(generation, url, codecType, platform) {
             url,
             platform,
             transport,
+            layerIcePreference: platform ? requestedTransport : null,
             transportTrial: race ? transport : null,
             comparedTransports: Boolean(race),
             rememberTransport: platform && !race,
+            onSessionEnd: (sessionId) => {
+                if (isActive() && sessionId && controlClient?.sessionId === sessionId) {
+                    if (leg.layerIcePreference === 'udp' && !leg.pendingLayerAfterTransportSwitch &&
+                        videoPaused && abrEngine.currentTrackId === abrEngine.audioTrackId && abrEngine.audioTrackId !== null) {
+                        leg.pendingLayerAfterTransportSwitch = {
+                            trackId: abrEngine.audioTrackId, reason: abrEngine.audioOnlyAuto ? ABR_REASON_AUTO_BANDWIDTH : 'manual_user',
+                            trial: null, backoffUntil: abrEngine.upgradeBackoffUntil, backoffMs: abrEngine.upgradeBackoffMs,
+                        };
+                    }
+                    controlClient.close();
+                    controlClient = null;
+                    layerSelect.disabled = true;
+                    wsStatusDot.classList.remove('ws-connected');
+                    wsStatusDot.classList.add('ws-disconnected');
+                }
+            },
+            onTransportFailure: () => {
+                if (!isActive() || !abrEngine.isAutoMode || document.hidden || streamParked ||
+                    (videoPaused && !abrEngine.audioOnlyAuto)) return false;
+                const pending = leg.pendingLayerAfterTransportSwitch;
+                const trial = pending ? pending.trial : abrEngine.upgradeTrial;
+                if (!trial) return false;
+                abrEngine.upgradeTrial = trial;
+                abrEngine.rollbackUpgrade();
+                const track = trial.fromTrack || abrEngine.trackRegistry[trial.from];
+                const height = trackShortSide(track) || 360;
+                const transport = track?.type === 'audio' ? 'udp' : iceTransportForLayerHeight(height);
+                leg.layerIcePreference = transport;
+                leg.forceTcp = transport === 'tcp';
+                leg.conf.url = withInitialHeight(leg.conf.url, height);
+                leg.pendingLayerAfterTransportSwitch = {
+                    trackId: trial.from, reason: ABR_REASON_AUTO_BANDWIDTH,
+                    decision: { decision: 'downgrade', reason: 'upgrade_rollback' }, trial: null,
+                    backoffUntil: abrEngine.upgradeBackoffUntil, backoffMs: abrEngine.upgradeBackoffMs,
+                };
+                return true;
+            },
             videoCodec: codecType,
             maxBitrate: EDGE_MAX_BITRATE_KBPS,
             insertableStreams: true, // The selected reader consumes both tracks for SEI/audio.
@@ -2821,7 +3096,7 @@ function negotiateAndConnect(generation, url, codecType, platform) {
         startupMark('whep-connected');
         if (window.parent) window.parent.postMessage('mmxplayer-connected', '*');
         if (sessionId) {
-            openControlClientWhenConnected(reader, url, sessionId, generation);
+            openControlClientWhenConnected(reader, reader.conf.url, sessionId, generation);
         } else {
             edgeMediaAttachAllowed = true;
             if (pendingEdgeMediaStream) attachEdgeMedia(pendingEdgeMediaStream, generation);
@@ -3007,93 +3282,21 @@ function shouldTryTcp(selected, threshold) {
         selected.incomingBps >= TCP_FALLBACK_MIN_INCOMING_BPS;
 }
 
-function maybeSwitchLowLayerToTcp(pc, pair, byId, eligible) {
-    const { isAutoMode, currentTrackId, videoTrackIds, layerSettledAt } = abrEngine;
-    if (!eligible || reader.lowLayerTcpAttempted || !isAutoMode || videoTrackIds.length < 2 ||
-        currentTrackId !== videoTrackIds[0] || pair?.state !== 'succeeded' ||
-        candidatePairProtocol(pair, byId) !== 'udp') {
-        lowLayerUdpObservation = null;
-        return false;
-    }
-
-    const now = performance.now();
-    const observation = lowLayerUdpObservation;
-    if (observation?.pc !== pc || observation.trackId !== currentTrackId ||
-        observation.layerSettledAt !== layerSettledAt || observation.visibilityRevision !== playbackVisibilityRevision) {
-        lowLayerUdpObservation = {
-            pc, trackId: currentTrackId, layerSettledAt,
-            visibilityRevision: playbackVisibilityRevision, since: now,
-        };
-        return false;
-    }
-    if (now - observation.since < LOW_LAYER_TCP_RECONNECT_MS || !reader.restartWithTcp()) return false;
-
-    reader.lowLayerTcpAttempted = true;
-    lowLayerUdpObservation = null;
-    console.warn(`[ICE] Lowest video layer on UDP for ${Math.floor((now - observation.since) / 1000)}s; retrying over TCP`);
-    return true;
-}
-
-// Tencent sends its 1440p/1080p/720p rungs over TCP. PPCDN's simulcast ladder
-// maps that to layers of 720p and above: once such a layer stays settled on UDP,
-// renegotiate this WHEP session over TCP once (the startup race only covers
-// auto cold starts).
-const HIGH_LAYER_TCP_SETTLE_MS = 10000;
-
 function trackShortSide(track) {
     const w = Number(track?.width) || 0;
     const h = Number(track?.height) || 0;
     return w > 0 && h > 0 ? Math.min(w, h) : (w || h);
 }
 
-function activeVideoLayerHeight() {
-    const track = abrEngine.trackRegistry?.[abrEngine.currentTrackId];
-    return track && track.type === 'video' ? trackShortSide(track) : 0;
-}
-
-// A manual pick moves the next connection with it (Tencent reattaches per
-// quality). Picking a TCP rung (720p and above) while the live session runs
-// over UDP also renegotiates it over TCP once; TCP->UDP waits for the next
-// session.
 function applyQualityIceTransport(trackId) {
     const track = abrEngine.trackRegistry?.[trackId];
-    const transport = iceTransportForLayerHeight(trackShortSide(track));
-    sessionIceTransport = transport;
-    highLayerUdpObservation = null;
-    if (transport !== 'tcp' || !reader) return;
-    reader.highLayerTcpAttempted = true;
-    if (!reader.forceTcp && reader.conf?.transportTrial == null &&
-        reader.lastAnswerHasTcp === true && reader.canSwitchTransport() && reader.restartWithTcp()) {
-        console.warn('[ICE] manual top-layer pick; re-negotiating this WHEP session over TCP');
-    }
-}
-
-function maybeSwitchHighLayerToTcp(pc, pair, byId, eligible) {
-    const { currentTrackId, layerSettledAt } = abrEngine;
-    const height = activeVideoLayerHeight();
-    if (!eligible || reader.highLayerTcpAttempted || currentTrackId === abrEngine.audioTrackId ||
-        height < ICE_TCP_MIN_HEIGHT || pair?.state !== 'succeeded' ||
-        candidatePairProtocol(pair, byId) !== 'udp') {
-        highLayerUdpObservation = null;
-        return false;
-    }
-
-    const now = performance.now();
-    const observation = highLayerUdpObservation;
-    if (observation?.pc !== pc || observation.trackId !== currentTrackId ||
-        observation.layerSettledAt !== layerSettledAt || observation.visibilityRevision !== playbackVisibilityRevision) {
-        highLayerUdpObservation = {
-            pc, trackId: currentTrackId, layerSettledAt,
-            visibilityRevision: playbackVisibilityRevision, since: now,
-        };
-        return false;
-    }
-    if (now - observation.since < HIGH_LAYER_TCP_SETTLE_MS || !reader.restartWithTcp()) return false;
-
-    reader.highLayerTcpAttempted = true;
-    highLayerUdpObservation = null;
-    console.warn(`[ICE] ${height}p video layer on UDP for ${Math.floor((now - observation.since) / 1000)}s; retrying over TCP`);
-    return true;
+    if (!track || !reader?.conf.platform || activePlaybackPath !== reader ||
+        reader.conf.transportTrial != null || reader.pc?.connectionState !== 'connected') return false;
+    const height = track.type === 'audio' ? 360 : trackShortSide(track);
+    const transport = track.type === 'audio' ? 'udp' : iceTransportForLayerHeight(height);
+    // Do not retry a failed preference on every switch within the same band.
+    if (!transport || reader.layerIcePreference === transport) return false;
+    return reader.restartWithTransport(transport, height);
 }
 
 function retryStartupOverTcp(reader, selected) {
@@ -3157,6 +3360,7 @@ function openControlClientWhenConnected(reader, whepUrl, sessionId, generation) 
 function resetSessionState() {
     previousTrackType = null;
     currentMediaStream = null;
+    lastDecodedVideoAt = 0;
     firstFrameDecoded = false;
     firstFrameCallbackArmed = false;
     if (firstFrameCallbackId !== null) video.cancelVideoFrameCallback?.(firstFrameCallbackId);
@@ -3179,8 +3383,6 @@ function resetSessionState() {
     negotiatedCodecs = { audio: null, video: null };
     hevcFallbackUsed = false;
     codecPathFallback = false;
-    lowLayerUdpObservation = null;
-    highLayerUdpObservation = null;
     lastStats = {
         videoBytes: 0, audioBytes: 0,
         videoPacketsLost: 0, audioPacketsLost: 0,
@@ -3826,13 +4028,9 @@ function startRacedPlayback(decision, generation, playConfig) {
 }
 
 function initControlClient(whepUrl, sessionId) {
-    // A P2P trial that reverts re-selects the same, never-stopped edge leg, so
-    // onSelected calls this again with the session it is already connected to.
-    // Tearing that control channel down and redialing it drops the layer list
-    // and resets ABR for no reason; keep the live one instead - unless it gave
-    // up on a stale session, in which case a confirmed onConnected for the same
-    // id deserves a fresh attempt.
-    if (controlClient && controlClient.sessionId === sessionId && !controlClient.gaveUp) return;
+    // The client owns reconnects for this WHEP session, including when a P2P
+    // trial re-selects the same edge leg.
+    if (controlClient?.sessionId === sessionId) return;
     // Destroy previous client to stop stale reconnects (and, when the WHEP
     // reader reconnected with a new session id, make sure the old session's
     // control retry loop is gone before dialing the new one).
@@ -3864,19 +4062,6 @@ function initControlClient(whepUrl, sessionId) {
             wsStatusDot.classList.add('ws-disconnected');
             layerSelect.disabled = true;
         },
-        // The control channel used its one reconnect on a session_id mmx no
-        // longer knows (typically an edge restart). Stop dialing the dead id
-        // and let the WHEP reader re-negotiate on its own: when its onConnected
-        // fires with a changed session id, initControlClient is called again
-        // with that new id. We must NOT force a re-negotiation here - if WHEP
-        // is still healthy and only /ws/control is failing, forcing a new
-        // session every time the handshake fails would reconnect video forever.
-        onReconnectExhausted: () => {
-            wsStatusDot.classList.remove('ws-connected');
-            wsStatusDot.classList.add('ws-disconnected');
-            layerSelect.disabled = true;
-            console.warn('[WS] Control channel lost its session; waiting for WHEP to re-negotiate with a new session_id');
-        },
         onTracksInfo: (tracks, activeId) => {
             startupMark('control-tracks-ready', '', trace, 'control-ws-start');
             playbackDebugLog("[UI] Received Tracks Info:", tracks);
@@ -3900,14 +4085,51 @@ function initControlClient(whepUrl, sessionId) {
             if (!layerSelect.disabled){
                 updateLayerSelectUI(tracks, activeId);
             }
+            const transportSwitch = reader?.pendingLayerAfterTransportSwitch;
             if (heavyLagAudio) {
                 syncHeavyLagAudio();
+            } else if (transportSwitch) {
+                const { trackId, reason, decision, trial, backoffUntil, backoffMs } = transportSwitch;
+                reader.pendingLayerAfterTransportSwitch = null;
+                initialHeightApplied = true;
+                abrEngine.upgradeBackoffUntil = backoffUntil;
+                abrEngine.upgradeBackoffMs = backoffMs;
+                if (abrEngine.videoTrackIds.includes(trackId) || trackId === abrEngine.audioTrackId) {
+                    abrEngine.upgradeTrial = trial && {
+                        ...trial, confirmedAt: activeId === trackId ? performance.now() : null,
+                    };
+                    if (trial && activeId === trackId &&
+                        trackShortSide(abrEngine.trackRegistry[trackId]) > 0 &&
+                        trackShortSide(abrEngine.trackRegistry[trackId]) !== Math.min(video.videoWidth, video.videoHeight)) {
+                        const { width, height } = abrEngine.trackRegistry[trackId];
+                        pendingLayerRender = { width, height, since: performance.now() };
+                    }
+                    if (activeId !== trackId && reason === ABR_REASON_AUTO_BANDWIDTH) {
+                        abrEngine.pendingTrackId = trackId;
+                        abrEngine.pendingSince = performance.now();
+                    }
+                    if (trackId === abrEngine.audioTrackId || activeId !== trackId || videoPaused) {
+                        switchMediaTrack(trackId, reason, decision, true);
+                    }
+                }
             } else if (pendingQualityTarget !== null) {
                 const queued = pendingQualityTarget;
                 pendingQualityTarget = null;
                 apiSwitchQuality(queued);
             } else {
                 maybeApplyInitialHeight(whepUrl);
+            }
+            // The edge can start on a different rung than requested (for
+            // example on a stream whose highest layer is 360p).
+            if (!transportSwitch && !videoPaused &&
+                abrEngine.pendingTrackId === null && applyQualityIceTransport(activeId)) {
+                initialHeightApplied = true;
+            } else if (reader?.conf.platform && activePlaybackPath === reader &&
+                abrEngine.pendingTrackId === null && !videoPaused) {
+                const height = trackShortSide(abrEngine.trackRegistry[activeId]);
+                if (iceTransportForLayerHeight(height) === reader.layerIcePreference) {
+                    reader.conf.url = withInitialHeight(reader.conf.url, height);
+                }
             }
             if (typeof window !== 'undefined' && typeof window.pplayer?.onTracksInfo === 'function') {
                 try { window.pplayer.onTracksInfo(tracks, activeId); } catch (e) {
@@ -3962,6 +4184,18 @@ function initControlClient(whepUrl, sessionId) {
             previousTrackType = currentTrack ? currentTrack.type : null;
             abrEngine.notifyLayerSwitched(id);
             completeAbrTelemetry(id);
+
+            // An Edge-imposed layer change bypasses switchMediaTrack().
+            // Bind ICE to the layer the server actually applied as well.
+            if (isNowVideo && !videoPaused && applyQualityIceTransport(id)) {
+                if (abrEngine.upgradeTrial?.rejected) abrEngine.backOffUpgrade(performance.now());
+                reader.pendingLayerAfterTransportSwitch = {
+                    trackId: id, reason: ABR_REASON_AUTO_BANDWIDTH, decision: null,
+                    trial: abrEngine.upgradeTrial, backoffUntil: abrEngine.upgradeBackoffUntil,
+                    backoffMs: abrEngine.upgradeBackoffMs,
+                };
+                return;
+            }
             
             // Pause video on audio-only to save bandwidth
             if (id === abrEngine.audioTrackId) {
@@ -3970,6 +4204,11 @@ function initControlClient(whepUrl, sessionId) {
                 restoreLayerRenderBuffer();
                 pauseVideoForAudioOnly();
             } else if (isNowVideo) {
+                const height = trackShortSide(currentTrack);
+                if (reader?.conf.platform && activePlaybackPath === reader &&
+                    iceTransportForLayerHeight(height) === reader.layerIcePreference) {
+                    reader.conf.url = withInitialHeight(reader.conf.url, height);
+                }
                 // Measure how long the media switch itself takes, and nudge the
                 // jitter buffer so the new keyframe is not stuck behind the old
                 // layer's late frames.
@@ -4092,7 +4331,7 @@ function pauseVideoForAudioOnly() {
     captureAudioOnlyCover();
     if (video && !video.paused) {
         console.log('[Main] Pausing video for audio-only mode');
-        video.pause();
+        pauseVideoIntentionally();
     }
 }
 
@@ -4225,8 +4464,9 @@ function updateLayerSelectUI(tracks, activeId) {
 }
 
 function stopStream() {
+    cancelLifecycleProbe();
+    lastDecodedVideoAt = 0;
     stopStartupMediaStats(startupTrace);
-    sessionIceTransport = null;
     if (firstFrameCallbackId !== null) video.cancelVideoFrameCallback?.(firstFrameCallbackId);
     firstFrameCallbackId = null;
     const transportRace = edgeTransportRace;
@@ -4328,20 +4568,18 @@ function decodeDiagnosticDetails(report, previous, decodedFrames) {
 async function updateStats() {
     // In raced mode the winning leg owns the PeerConnection; in direct mode
     // it's the reader. activePlaybackPath covers both once media is flowing.
+    ensurePlaybackNotPaused();
     const pc = playbackPeer();
     if (pc?.connectionState !== 'connected' && pc?.connectionState !== 'checking') {
-        lowLayerUdpObservation = null;
-        highLayerUdpObservation = null;
         if (heavyLagAudio) {
             heavyLagAudio.useLowest = true;
             heavyLagAudio.pauseSent = false;
             heavyLagAudio.lowest = undefined;
             if (activePlaybackPathName === 'p2p') fallbackHeavyLagP2P?.();
         }
-        checkVideoFreeze(true);
+        checkVideoFreeze(true, autoAbrHandlesStalls());
         return;
     }
-
     try {
         if (heavyLagAudio) {
             if (currentMediaStream) attachPlaybackMedia(currentMediaStream);
@@ -4385,6 +4623,7 @@ async function updateStats() {
 
         const { pair, byId } = selectedCandidatePairOf(stats);
         networkStats = pair;
+        const iceProtocol = pair?.state === 'succeeded' ? candidatePairProtocol(pair, byId) : null;
 
         // --- Compute live metrics ---
         let videoKbps = 0;
@@ -4450,6 +4689,13 @@ async function updateStats() {
                     if (fps > 0) abrFps = fps;
                 }
             }
+            const decodedAdvanced = Number.isFinite(videoStats.framesDecoded) &&
+                videoStats.framesDecoded > 0 &&
+                (lastStats.videoPC !== pc ||
+                 lastStats.videoReportId !== videoStats.id ||
+                 !Number.isFinite(lastStats.videoFramesDecoded) ||
+                 videoStats.framesDecoded > lastStats.videoFramesDecoded);
+            if (decodedAdvanced) lastDecodedVideoAt = Date.now();
             lastStats.videoTimestamp = videoStats.timestamp;
             lastStats.videoTrackId = trackId;
             lastStats.videoReportId = videoStats.id;
@@ -4573,7 +4819,11 @@ async function updateStats() {
         const layerSwitchRendering = pendingLayerRender !== null;
         const videoActiveForAbr = isVideoActive && !layerSwitchRendering;
         const lowFpsStallStarted = firstFrameDecoded && videoActiveForAbr && trackLowFpsStall(averageDecodedFps);
-        checkVideoFreeze(abrFps === 0 || pc.connectionState !== 'connected');
+        const freezeDelta = Number.isFinite(videoSampleSeconds) ?
+            videoStats.totalFreezesDuration - previousVideoReport?.totalFreezesDuration : NaN;
+        const frozen = abrFps === 0 || freezeDelta >= 0.8 * videoSampleSeconds ||
+            lagTracker.stalledSince !== null || pc.connectionState !== 'connected';
+        checkVideoFreeze(frozen, autoAbrHandlesStalls());
         // The stall watchdog only starts after the first video frame has been
         // decoded. The edge-primary model selects edge on WHEP connection,
         // before any frame arrives, so fps=0 during the cold-start window is
@@ -4648,7 +4898,7 @@ async function updateStats() {
         const edgeTcpAvailable = edgeReaderConnected && !reader.conf.transportTrial &&
             !reader.forceTcp && reader.lastAnswerHasTcp === true &&
             reader.canSwitchTransport();
-        if (edgeTcpAvailable && isVideoActive && rttMs > MEDIA_RTT_TCP_RECONNECT_MS) {
+        if (edgeTcpAvailable && !reader.conf.platform && isVideoActive && rttMs > MEDIA_RTT_TCP_RECONNECT_MS) {
             mediaRttHighStreak++;
             if (mediaRttHighStreak >= MEDIA_RTT_TCP_CONFIRMATIONS) {
                 mediaRttHighStreak = 0;
@@ -4659,10 +4909,12 @@ async function updateStats() {
         } else {
             mediaRttHighStreak = 0;
         }
+        const emittedDelta = videoSampleSeconds !== null && videoSampleSeconds > 0 &&
+            videoStats.jitterBufferEmittedCount - previousVideoReport?.jitterBufferEmittedCount;
+        const delayDelta = videoStats?.jitterBufferDelay - previousVideoReport?.jitterBufferDelay;
         const abrSample = {
             videoKbps,
             audioKbps,
-            incomingKbps,
             fps: abrFps,
             statsFps: averageDecodedFps,
             sourceFps,
@@ -4675,19 +4927,30 @@ async function updateStats() {
             candidatePairId: networkStats?.id ?? null,
             isVideoActive,
             layerSwitchRendering,
+            protocol: iceProtocol,
+            jitterOutputFps: Number.isFinite(emittedDelta) && emittedDelta >= 0 ? emittedDelta / videoSampleSeconds : null,
+            jitterDelayMs: emittedDelta > 0 && delayDelta >= 0 ? delayDelta * 1000 / emittedDelta : null,
+            frozen,
+            freezeSeconds: frozen ? Math.max(0, now - Math.min(videoFreezeSince ?? now,
+                lagTracker.stalledSince ?? now)) / 1000 : 0,
+            paused: streamParked || (!autoAudioOnly && (videoPaused || (video.paused && !layerSwitchRendering))),
         };
         const abrPhase = !sameVisibilityInterval ? 'visibility_boundary' :
             document.hidden ? 'page_hidden' :
             activePlaybackPathName !== 'edge' ? 'non_edge_path' :
-            !controlClient?.ws || controlClient.ws.readyState !== WebSocket.OPEN
+            !controlClient?.ready || controlClient.ws?.readyState !== WebSocket.OPEN
                 ? 'control_disconnected' : 'evaluated';
-        if (maybeSwitchLowLayerToTcp(pc, pair, byId, edgeTcpAvailable &&
-            abrPhase === 'evaluated' && videoActiveForAbr && !video.paused && lastVideoPlaybackPeer === pc)) return;
-        if (maybeSwitchHighLayerToTcp(pc, pair, byId, edgeTcpAvailable &&
-            abrPhase === 'evaluated' && videoActiveForAbr && !video.paused && lastVideoPlaybackPeer === pc)) return;
         let downgradeReason = '';
         if (abrPhase === 'evaluated') {
             const abrDecision = abrEngine.update(abrSample);
+            if (!abrDecision && !abrSample.paused && abrEngine.isAutoMode && !abrEngine.upgradeTrial &&
+                abrEngine.pendingTrackId === null && abrEngine.goodMediaStreak >= 5 && reader?.conf.platform) {
+                const height = abrEngine.trackShortSide(abrEngine.currentTrackId);
+                if (height > 0 && reader.rememberedHeight !== height) {
+                    rememberedAutoHeight(reader.conf.url, height);
+                    reader.rememberedHeight = height;
+                }
+            }
             if (abrDecision && abrDecision.targetTrackId !== undefined &&
                 abrDecision.targetTrackId !== null &&
                 abrEngine.isAutoMode) {
@@ -4697,7 +4960,6 @@ async function updateStats() {
                 const onAudioOnly = abrEngine.currentTrackId === abrEngine.audioTrackId;
                 if (!videoPaused || targetAudio || onAudioOnly) {
                     if (abrDecision.decision === 'downgrade') {
-                        abrDowngradeAt = performance.now();
                         downgradeReason = abrDecision.reason;
                     }
                     switchMediaTrack(abrDecision.targetTrackId, ABR_REASON_AUTO_BANDWIDTH, {
@@ -4746,7 +5008,7 @@ async function updateStats() {
                 ' nominal=' + f(sourceFps) + '(' + nominal.origin + ') receive=' + f(arrivalFps) +
                 ' upgradeMin=' + f(abrEngine.upgradeMinFps) +
                 ' next=' + (abrEngine.videoTrackIds[abrEngine.ladderIndex(trackId) + 1] ?? '-') +
-                ' good=' + abrEngine.goodMediaStreak + ' bad=' + abrEngine.badMediaStreak +
+                 ' good=' + abrEngine.goodMediaStreak + ' badSeconds=' + f(abrEngine.lowFpsSeconds) +
                 ' lowFpsFor=' + f(abrEngine.lowFpsSeconds) + 's' +
                 ' rtt=' + f(rttMs) + 'ms loss=' + f(videoLossPct) + '% incoming=' + f(incomingKbps) + 'kbps'
             );
@@ -4755,6 +5017,7 @@ async function updateStats() {
         let html = renderStatGroup('Connection', {
             'Type': activePlaybackPathName === 'p2p' ? 'p2p' : 'edge-node',
             'edge-node-name': activePlaybackPathName === 'p2p' ? null : activeEdgeNodeName,
+            'ICE-connection': iceProtocol === 'tcp' || iceProtocol === 'udp' ? iceProtocol.toUpperCase() : null,
         });
 
         const displayW = videoStats && (video.videoWidth || videoStats.frameWidth);
@@ -4906,6 +5169,7 @@ function warmPlayKey(opts) {
         appId: String(opts.appId || '').trim(),
         streamName: String(opts.streamName || '').trim(),
         codec: normalizeCodecName(opts.codec),
+        qualityHeight: qualityHeight(opts.quality),
         p2p: opts.p2p !== undefined ? opts.p2p !== false : preferP2P(),
     });
 }
@@ -4959,7 +5223,7 @@ function parkWarmSession() {
         clearInterval(statsInterval);
         statsInterval = null;
     }
-    video.pause();
+    pauseVideoIntentionally();
     catchUpController.reset();
     stallWatchdog.reset();
     lagTracker.reset();
@@ -5108,7 +5372,6 @@ async function apiPlay(input = {}) {
         lastStartManual = false;
         resetSessionState();
         pendingQualityTarget = opts.quality !== undefined ? opts.quality : null;
-        sessionIceTransport = resolveSessionIceTransport(opts, url);
         await startDirectWhepUrl(url, generation, ppcenter);
         return true;
     }
@@ -5141,7 +5404,6 @@ async function apiPlay(input = {}) {
 
     resetSessionState();
     pendingQualityTarget = opts.quality !== undefined ? opts.quality : null;
-    sessionIceTransport = resolveSessionIceTransport(opts);
     ensurePlaybackCodec();
 
     try {
@@ -5250,7 +5512,7 @@ function apiSetMediaPaused(kind, paused = true) {
     }
     if (kind === 'video') {
         videoPaused = wantPaused;
-        if (wantPaused) video.pause();
+        if (wantPaused) pauseVideoIntentionally();
         else video.play().catch(() => {});
     } else {
         audioPaused = wantPaused;
@@ -5510,22 +5772,11 @@ function jitteredDelay(baseMs) {
   return baseMs + Math.random() * baseMs;
 }
 
-// A control WebSocket can only attach to a live WHEP session: mmx resolves
-// session_id server-side (404 "session not found" once the session is gone -
-// edge restart, publisher offline, or the WHEP peer connection closed). The
-// browser does not expose that HTTP status to WebSocket callers, so a stale
-// session_id and a transient network blip both look like a failed handshake
-// followed by onclose 1006. Distinguish them by counting consecutive attempts
-// that never reached onopen, and allow the old session_id at most ONE
-// reconnect:
-//   - a session that was open before: the first failed reconnect ends it;
-//   - the initial dial itself: one retry before ending it.
-// When the budget is spent the client stops. The WHEP reader re-negotiates on
-// its own if the session died; its onConnected then carries the (possibly new)
-// session_id and a fresh control client attaches with it. A healthy WHEP whose
-// control channel alone is failing is left alone, not forced into a new session.
-const CONTROL_WS_FAILURES_AFTER_OPEN = 1;
-const CONTROL_WS_INITIAL_MAX_FAILURES = 2;
+const CONTROL_WS_RETRY_BASE_MS = 1000;
+const CONTROL_WS_RETRY_MAX_MS = 15000;
+const CONTROL_WS_HANDSHAKE_MS = 15000;
+const CONTROL_WS_PING_MS = 10000;
+const CONTROL_WS_IDLE_MS = 45000;
 
 // ==========================================
 // 1. MMX Control Client (WebSocket Protocol)
@@ -5537,35 +5788,22 @@ class MMXControlClient {
         this.ws = null;
         this.pingInterval = null;
         this.tracks = [];
-        
-        // [Added] Reconnect state
-        this.isIntentionalClose = false; // whether the user closed it intentionally
+        this.ready = false;
+        this.isIntentionalClose = false;
         this.reconnectTimer = null;
-        this.reconnectDelay = 3000; // 3-second reconnect delay
-
-        // A reconnect attempt that never reaches onopen is a failed handshake.
-        // failedConnects counts consecutive such attempts; openedOnce records
-        // that this client attached to a real session at least once, which
-        // tightens the retry budget to a single reconnect (see the constants
-        // above). gaveUp latches once the budget is spent so initControlClient
-        // can decide whether a later onConnected for the same session should
-        // retry from scratch.
-        this.attemptOpened = false;
-        this.failedConnects = 0;
-        this.openedOnce = false;
-        this.gaveUp = false;
+        this.handshakeTimer = null;
+        this.reconnectDelay = CONTROL_WS_RETRY_BASE_MS;
+        this.lastMessageAt = 0;
 
         // 1. Parse the WHEP URL to extract host, protocol, and path
         let pathName = '';
         let wsHost = '';
         let wsProtocol = 'ws:';
-        let wsPort = '80';
 
         try {
             const urlObj = new URL(whepUrl);
             wsHost = urlObj.host;
             wsProtocol = urlObj.protocol === 'https:' ? 'wss:' : 'ws:';
-            wsPort = urlObj.port || (urlObj.protocol === 'https:' ? '443' : '80');
 
             const parts = urlObj.pathname.split('/');
             const whepIndex = parts.indexOf('whep');
@@ -5583,8 +5821,7 @@ class MMXControlClient {
         }
 
         // 2. Build the WebSocket URL (reusing the WHEP HTTP port)
-        const cleanHost = wsHost.split(':')[0];
-        this.wsUrl = `${wsProtocol}//${cleanHost}:${wsPort}/ws/control?session_id=${sessionId}&path=${encodeURIComponent(pathName)}`;
+        this.wsUrl = `${wsProtocol}//${wsHost}/ws/control?session_id=${encodeURIComponent(sessionId)}&path=${encodeURIComponent(pathName)}`;
 
         playbackDebugLog(`[WS] Path: ${pathName}, URL: ${this.wsUrl}`);
         
@@ -5592,76 +5829,50 @@ class MMXControlClient {
     }
 
     connect() {
-        // Clear any previous reconnect timer
-        if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+        if (this.isIntentionalClose || this.ws) return;
+        this.reconnectTimer = null;
 
         playbackDebugLog(`[WS] Connecting...`);
-        this.attemptOpened = false;
-        this.ws = new WebSocket(this.wsUrl);
+        const ws = this.ws = new WebSocket(this.wsUrl);
+        this.handshakeTimer = setTimeout(() => {
+            if (this.ws === ws && !this.ready) ws.close();
+        }, CONTROL_WS_HANDSHAKE_MS);
 
-        this.ws.onopen = () => {
+        ws.onopen = () => {
+            if (this.ws !== ws) return;
             playbackDebugLog('[WS] Connected');
-            // Connected; reset the intentional-close flag
-            this.isIntentionalClose = false;
-            this.attemptOpened = true;
-            this.openedOnce = true;
-            this.failedConnects = 0;
-            
-            if (this.callbacks.onConnected) this.callbacks.onConnected();
-            this.startHeartbeat(); 
+            this.lastMessageAt = Date.now();
+            this.startHeartbeat();
         };
 
-        this.ws.onmessage = (event) => {
+        ws.onmessage = (event) => {
+            if (this.ws !== ws) return;
             try {
                 const msg = JSON.parse(event.data);
+                this.lastMessageAt = Date.now();
                 this.handleMessage(msg);
             } catch (e) {
                 console.error('[WS] Processing error:', e);
             }
         };
 
-        this.ws.onclose = (e) => {
+        ws.onclose = (e) => {
+            if (this.ws !== ws) return;
+            this.ws = null;
+            this.ready = false;
+            clearTimeout(this.handshakeTimer);
             playbackDebugLog(`[WS] Closed (Code: ${e.code}, Reason: ${e.reason})`);
             this.stopHeartbeat();
-            
-            if (this.callbacks.onDisconnected) this.callbacks.onDisconnected();
-
-            // [Core fix] Auto-reconnect with jitter so a mass edge outage does not make every client retry in lockstep
-            if (!this.isIntentionalClose) {
-                // A handshake that never opened means the session_id itself is
-                // likely gone. The old session_id gets at most one reconnect:
-                // if this client had attached before, a single failed retry
-                // ends it; the initial dial gets one retry. Either way, once
-                // that budget is spent we stop dialing the dead id and wait for
-                // the WHEP reader's own re-negotiation to supply a new one.
-                if (!this.attemptOpened) {
-                    this.failedConnects++;
-                    const limit = this.openedOnce
-                        ? CONTROL_WS_FAILURES_AFTER_OPEN
-                        : CONTROL_WS_INITIAL_MAX_FAILURES;
-                    if (this.failedConnects >= limit) {
-                        this.gaveUp = true;
-                        console.warn(
-                            `[WS] Control handshake failed ${this.failedConnects} times in a row ` +
-                            `(session ${this.sessionId} is likely gone); waiting for WHEP to re-negotiate`);
-                        if (this.callbacks.onReconnectExhausted) this.callbacks.onReconnectExhausted();
-                        return;
-                    }
-                } else {
-                    this.failedConnects = 0;
-                }
-
-                const delay = jitteredDelay(this.reconnectDelay);
-                console.warn(`[WS] Connection lost unexpectedly. Retrying in ${Math.round(delay)}ms...`);
-                this.reconnectTimer = setTimeout(() => {
-                    this.connect();
-                }, delay);
-            }
+            this.callbacks.onDisconnected?.();
+            if (this.isIntentionalClose) return;
+            const delay = jitteredDelay(this.reconnectDelay);
+            this.reconnectDelay = Math.min(this.reconnectDelay * 2, CONTROL_WS_RETRY_MAX_MS);
+            console.warn(`[WS] Control disconnected; retrying in ${Math.round(delay)}ms`);
+            this.reconnectTimer = setTimeout(() => this.connect(), delay);
         };
 
-        this.ws.onerror = (err) => {
-            // onerror is usually followed by onclose; reconnect logic lives in onclose
-            console.error('[WS] Connection Error', err);
+        ws.onerror = () => {
+            if (this.ws === ws) ws.close();
         };
     }
 
@@ -5685,6 +5896,12 @@ class MMXControlClient {
                 }
 
                 this.tracks = tracks;
+                if (!this.ready) {
+                    this.ready = true;
+                    clearTimeout(this.handshakeTimer);
+                    this.reconnectDelay = CONTROL_WS_RETRY_BASE_MS;
+                    this.callbacks.onConnected?.();
+                }
                 if (this.callbacks.onTracksInfo) {
                     this.callbacks.onTracksInfo(tracks, activeId);
                 }
@@ -5827,9 +6044,10 @@ class MMXControlClient {
         this.stopHeartbeat();
         this.pingInterval = setInterval(() => {
             if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-                this.ws.send(JSON.stringify({ type: 'PING' }));
+                if (Date.now() - this.lastMessageAt >= CONTROL_WS_IDLE_MS) this.ws.close();
+                else this.ws.send(JSON.stringify({ type: 'PING' }));
             }
-        }, 30000);
+        }, CONTROL_WS_PING_MS);
     }
 
     stopHeartbeat() {
@@ -5844,11 +6062,14 @@ class MMXControlClient {
         this.isIntentionalClose = true;
         
         if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+        clearTimeout(this.handshakeTimer);
+        this.ready = false;
         this.stopHeartbeat();
         
         if (this.ws) {
-            this.ws.close();
+            const ws = this.ws;
             this.ws = null;
+            ws.close();
         }
     }
 }
@@ -5870,6 +6091,7 @@ class MediaMTXWebRTCReader {
     this.conf = conf;
     this.state = 'getting_codecs';
     this.restartTimeout = null;
+    this.upgradeConnectTimer = null;
     this.pc = null;
     this.offerData = null;
     this.sessionUrl = null;
@@ -5878,18 +6100,17 @@ class MediaMTXWebRTCReader {
     // otherwise UDP preference. A one-shot startup retry can still explicitly
     // select TCP when the current session supports it.
     this.forceTcp = (conf.transport || (conf.platform && readRememberedIceTransport(conf.url))) === 'tcp';
-    // Only try TCP when the last answer advertised a TCP candidate.
+    this.layerIcePreference = conf.layerIcePreference;
+    this.pendingLayerAfterTransportSwitch = null;
+    // Only switch to a transport advertised by the last answer.
     this.lastAnswerHasTcp = false;
+    this.lastAnswerHasUdp = false;
     // Bounded UDP<->TCP alternation: even when both transports keep failing,
     // stop switching after this many changes and keep retrying the last one.
     this.transportSwitchCount = 0;
     this.transportStableTimer = null;
     // A failed TCP path cannot re-trigger the one-shot startup fallback.
     this.tcpFallbackAttempted = false;
-    // A failed low-layer retry should not interrupt playback every two minutes.
-    this.lowLayerTcpAttempted = false;
-    // The high-layer (720p and above) TCP routing runs once per reader.
-    this.highLayerTcpAttempted = false;
     // The ICE-connected early check runs once per reader.
     this.tcpEarlyChecked = false;
     // Consecutive WHEP 404s; see STREAM_GONE_MAX_404.
@@ -5915,6 +6136,7 @@ class MediaMTXWebRTCReader {
   close() {
     const staleSessionUrl = this.sessionUrl;
     this.state = 'closed';
+    if (this.upgradeConnectTimer !== null) clearTimeout(this.upgradeConnectTimer);
     if (this.pc !== null) {
       this.pc.close();
       this.pc = null;
@@ -5993,6 +6215,7 @@ class MediaMTXWebRTCReader {
       ? err.httpStatus : undefined;
     const message = (err && typeof err === 'object' && err.message) ? err.message : String(err);
     if (this.state === 'running') {
+      clearTimeout(this.upgradeConnectTimer);
       // Refresh discovery after a failed session, even when cached STUN
       // configuration was still within its normal lifetime.
       iceServerCache.delete(this.iceServerCacheKey);
@@ -6013,7 +6236,13 @@ class MediaMTXWebRTCReader {
         else this.conf.onError?.(message, httpStatus);
         return;
       }
-      if (this.forceTcp) {
+      const rolledBack = !this.conf.transportTrial && httpStatus !== 401 && httpStatus !== 403 &&
+        this.conf.onTransportFailure?.();
+      if (rolledBack) {
+        console.warn('[ICE] upgrade transport failed; reconnecting on the previous layer');
+      } else if (this.layerIcePreference) {
+        this.forceTcp = this.layerIcePreference === 'tcp';
+      } else if (this.forceTcp) {
         if (this.canSwitchTransport()) {
           this.transportSwitchCount++;
           this.forceTcp = false;
@@ -6031,6 +6260,8 @@ class MediaMTXWebRTCReader {
           console.warn('[ICE] transport switch limit reached; retrying UDP');
         }
       }
+      this.state = 'restarting';
+      this.conf.onSessionEnd?.(this.sessionId);
       const staleSessionUrl = this.sessionUrl;
       if (this.pc !== null) {
         this.pc.close();
@@ -6069,7 +6300,6 @@ class MediaMTXWebRTCReader {
           return;
         }
       }
-      this.state = 'restarting';
       // Jittered, same reasoning as MMXControlClient's reconnect above: a
       // mass Edge disconnect must not make every reader retry in lockstep.
       this.restartTimeout = window.setTimeout(() => {
@@ -6111,6 +6341,11 @@ class MediaMTXWebRTCReader {
           // gone (and that nothing will ever clean up — an endless,
           // silently-failing WS reconnect loop against a dead session_id).
           if (this.state !== 'running') return;
+          if (this.pendingLayerAfterTransportSwitch?.trial && this.pc?.connectionState !== 'connected') {
+              this.upgradeConnectTimer = window.setTimeout(() => {
+                  this.#handleError('upgrade ICE handshake timed out');
+              }, 8000);
+          }
           if (this.conf.onConnected) this.conf.onConnected();
       })
       .catch((err) => {
@@ -6245,7 +6480,10 @@ class MediaMTXWebRTCReader {
       const state = this.pc ? this.pc.iceGatheringState : '';
       this.#timing('gathering-' + state, '', state === 'complete' ? 'gathering-gathering' : '');
     };
-    this.pc.onconnectionstatechange = () => this.#onConnectionState();
+    const pc = this.pc;
+    pc.onconnectionstatechange = () => {
+      if (this.pc === pc) this.#onConnectionState();
+    };
     this.pc.ontrack = (evt) => this.#onTrack(evt);
 
     this.#timing('offer-start');
@@ -6348,7 +6586,14 @@ class MediaMTXWebRTCReader {
     // Remember whether the edge offered a TCP listener, even though we strip
     // it for the normal UDP-preferred session. The connect-time RTT check
     // uses this to decide whether a TCP retry is possible.
-    this.lastAnswerHasTcp = sdpHasTcp(original);
+    const { tcp, udp } = sdpCandidateCounts(original);
+    this.lastAnswerHasTcp = tcp > 0;
+    this.lastAnswerHasUdp = udp > 0;
+
+    if ((this.layerIcePreference === 'tcp' && !this.lastAnswerHasTcp) ||
+        (this.layerIcePreference === 'udp' && !this.lastAnswerHasUdp)) {
+      throw new Error(`Edge did not advertise ${this.layerIcePreference.toUpperCase()} ICE for this layer`);
+    }
 
     let sdp;
     if (this.forceTcp) {
@@ -6363,6 +6608,7 @@ class MediaMTXWebRTCReader {
       }
     } else {
       sdp = preferUdpSdp(original, 'ICE');
+      if (!this.lastAnswerHasUdp && this.lastAnswerHasTcp) this.forceTcp = true;
     }
     this.#timing('remote-description-start');
     return this.pc.setRemoteDescription(new RTCSessionDescription({ type: 'answer', sdp })).then(() => {
@@ -6378,22 +6624,38 @@ class MediaMTXWebRTCReader {
   // Re-negotiate this same WHEP session over the edge's TCP listener. It
   // closes the current PC and reuses this reader, so a mid-session call is a
   // brief reconnect of the existing player. The caller decides when to switch.
-  // Returns false when the switch was not made (already TCP, no TCP on the
-  // edge, or the bounded transport-switch budget is exhausted).
   restartWithTcp() {
-    if (this.state === 'closed' || this.forceTcp || this.lastAnswerHasTcp !== true) return false;
-    if (!this.canSwitchTransport()) {
-      console.warn('[ICE] transport switch limit reached; staying on UDP');
+    return this.restartWithTransport('tcp');
+  }
+
+  restartWithTransport(transport, height = 0) {
+    const tcp = transport === 'tcp';
+    if (this.state !== 'running' || (!height && this.layerIcePreference)) return false;
+    if (height) this.layerIcePreference = transport;
+    if (this.forceTcp === tcp) return false;
+    if (!height && !(tcp ? this.lastAnswerHasTcp : this.lastAnswerHasUdp)) return false;
+    if (!height && !this.canSwitchTransport()) {
+      console.warn('[ICE] transport switch limit reached; keeping the current transport');
       return false;
     }
-    this.transportSwitchCount++;
-    this.forceTcp = true;
-    this.tcpFallbackAttempted = true;
+    if (height) {
+      const url = new URL(this.conf.url, globalThis.location?.href);
+      url.searchParams.set('initialHeight', String(height));
+      this.conf.url = url.toString();
+    }
+    // An ABR layer change is already rate-limited by its own state machine.
+    // Do not spend the failure-retry budget on these intentional switches.
+    if (height) this.transportSwitchCount = 0;
+    else this.transportSwitchCount++;
+    this.forceTcp = tcp;
+    if (tcp) this.tcpFallbackAttempted = true;
     if (this.transportStableTimer !== null) {
       clearTimeout(this.transportStableTimer);
       this.transportStableTimer = null;
     }
-    console.warn('[ICE] re-negotiating this WHEP session over TCP');
+    console.warn(`[ICE] re-negotiating this WHEP session over ${transport.toUpperCase()}`);
+    this.state = 'restarting';
+    this.conf.onSessionEnd?.(this.sessionId);
     const staleSessionUrl = this.sessionUrl;
     if (this.pc !== null) {
       this.pc.close();
@@ -6410,7 +6672,6 @@ class MediaMTXWebRTCReader {
       clearTimeout(this.restartTimeout);
       this.restartTimeout = null;
     }
-    this.state = 'restarting';
     this.restartTimeout = window.setTimeout(() => {
       this.restartTimeout = null;
       if (this.state !== 'restarting') return;
@@ -6455,6 +6716,7 @@ class MediaMTXWebRTCReader {
       this.pc.connectionState === 'connected' ? 'remote-description-ready' : '');
     this.#observeDtlsTransports();
     if (this.pc.connectionState === 'connected') {
+      clearTimeout(this.upgradeConnectTimer);
       // This transport just worked; make the next connection start with it.
       // forceTcp matches the SDP actually applied by #setAnswer (the answer
       // with no TCP sets it back to false).
@@ -6502,16 +6764,15 @@ exports["jitteredDelay"] = jitteredDelay;
 __modules["/abr-engine.mjs"] = function (module, exports, __require) {
 
 // Client-side ABR. After stable playback, try the next video layer on
-// the existing WebRTC session and keep it if media stays healthy. A browser
-// capacity estimate can shorten the wait before a trial.
+// the existing WebRTC session and keep it if media stays healthy.
 const ABR_CFG = {
-    WARMUP_MS: 15000,
-    LAYER_SETTLE_MS: 5000,
+    WARMUP_MS: 4000,
+    LAYER_SETTLE_MS: 4000,
     PENDING_TIMEOUT_MS: 8000,
 
     LOSS_UPGRADE_PCT: 0.3,
     LOSS_DOWNGRADE_PCT: 1,
-    LOSS_SEVERE_PCT: 5,
+    TCP_BUFFER_GROWTH_MS: 50,
     RTT_STABLE_FACTOR: 1.30,
     RTT_DOWNGRADE_FACTOR: 2,
     RTT_DOWNGRADE_MARGIN_MS: 120,
@@ -6526,45 +6787,32 @@ const ABR_CFG = {
     // while the stat panel still shows the high media RTT.
     RTT_UPGRADE_LATCH_MS: 5000,
     FPS_LOW_RATIO: 0.75,
-    FPS_AVERAGE_LOW_RATIO: 0.80,
-    FPS_DOWNGRADE_SECONDS: 5,
-    FPS_AUDIO_ONLY_RATIO: 0.50,
-    FPS_AUDIO_ONLY_SECONDS: 10,
+    FPS_DOWNGRADE_THRESHOLD: 24,
+    FPS_DOWNGRADE_SECONDS: 3,
+    HEAVY_STALL_SECONDS: 5,
     SOURCE_FPS_MIN: 10,
     // Receiving video bytes but decoding no frames at all is a hard decode
     // stall (same threshold as StallWatchdog). It must count as bad media, or
     // ABR holds while the watchdog tears the whole session down.
-    STALL_VIDEO_KBPS_MIN: 20,
-    BAD_MEDIA_CONFIRMATIONS: 3,
     GOOD_MEDIA_CONFIRMATIONS: 5,
     // The browser's framesPerSecond is the decoded FPS shown in Stats.
     // Compare it with a short average of the source's received-frame rate.
     UPGRADE_FPS_TOLERANCE: 4,
     UPGRADE_TRIAL_FPS_TOLERANCE: 2,
     SOURCE_FPS_WINDOW_SECONDS: 5,
-    UPGRADE_SOFT_MISS_TOLERANCE: 1,
-    UPGRADE_WITH_ESTIMATE_MS: 10000,
-    UPGRADE_STABLE_MS: 15000,
-    UPGRADE_TRIAL_MIN_MS: 10000,
-    UPGRADE_TRIAL_MAX_MS: 15000,
+    UPGRADE_STABLE_MS: 25000,
+    UPGRADE_TRIAL_MS: 15000,
 
-    UPGRADE_HEADROOM: 1.20,
-    LAYER_BITRATE_RATIO: 1.35,
     UPGRADE_BACKOFF_MS: 90000,
-    UPGRADE_BACKOFF_MAX_MS: 8 * 60 * 1000,
+    UPGRADE_BACKOFF_MAX_MS: 600000,
 
     // Audio-only is the tier below the lowest video layer. Once there,
     // require this much continuously healthy audio before trying video again.
-    AUDIO_ONLY_RECOVERY_MS: 15000,
+    AUDIO_ONLY_RECOVERY_MS: 25000,
 };
 
 function abrNow() {
     return (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
-}
-
-function abrTrackKbps(track) {
-    const bps = Number(track && track.bitrate) || 0;
-    return bps > 0 ? bps / 1000 : 0;
 }
 
 class ABREngine {
@@ -6600,10 +6848,14 @@ class ABREngine {
         this.pendingSince = 0;
         this.startedAt = abrNow();
         this.layerSettledAt = this.startedAt;
-        this.measuredKbpsByTrack = {};
         this.rttWindow = [];
         this.candidatePairId = null;
+        this.lastSampleAt = null;
         this.arrivalFps = 0;
+        // Highest/last known source frame rate. Kept across layer switches so a
+        // throttled link cannot redefine "healthy" to its own degraded rate.
+        this.sourceFpsReference = 0;
+        this.nominalSourceFps = 0;
         this.upgradeBackoffUntil = 0;
         this.upgradeBackoffMs = ABR_CFG.UPGRADE_BACKOFF_MS;
         this.stableSince = null;
@@ -6617,9 +6869,10 @@ class ABREngine {
 
     resetCounters() {
         this.goodMediaStreak = 0;
-        this.badMediaStreak = 0;
         this.lowFpsSeconds = 0;
-        this.softUpgradeMisses = 0;
+        this.severeSeconds = 0;
+        this.previousJitterMs = null;
+        this.bufferGrowthSamples = 0;
         this.resetSourceFpsWindow();
     }
 
@@ -6641,14 +6894,14 @@ class ABREngine {
         }
         this.sourceFpsAverage = this.sourceFpsWindow.reduce(
             (total, sample) => total + sample.frames, 0) / this.sourceWindowSeconds;
+        this.sourceFpsReference = Math.max(this.sourceFpsReference, this.sourceFpsAverage);
     }
 
     setPageHidden(hidden) {
         const now = abrNow();
         if (hidden) {
             this.hiddenSince ??= now;
-            this.badMediaStreak = 0;
-            this.lowFpsSeconds = 0;
+            this.resetCounters();
             this.audioHealthySince = null;
             this.resetSourceFpsWindow();
             return;
@@ -6660,11 +6913,15 @@ class ABREngine {
         if (this.upgradeTrial?.confirmedAt != null) {
             this.upgradeTrial.confirmedAt += now - Math.max(this.hiddenSince, this.upgradeTrial.confirmedAt);
         }
+        if (this.pendingTrackId !== null) this.pendingSince += now - Math.max(this.hiddenSince, this.pendingSince);
         this.hiddenSince = null;
     }
 
     beginSession() {
+        const { upgradeBackoffUntil, upgradeBackoffMs } = this;
         this.reset();
+        this.upgradeBackoffUntil = upgradeBackoffUntil;
+        this.upgradeBackoffMs = upgradeBackoffMs;
         this.currentTrackId = null;
         this.videoTrackIds = [];
         this.audioTrackId = null;
@@ -6691,7 +6948,6 @@ class ABREngine {
         // A changed ladder (publisher restarted with different layers) makes
         // previously measured per-track costs meaningless.
         if (previousLadder !== this.videoTrackIds.join(',')) {
-            this.measuredKbpsByTrack = {};
             this.upgradeTrial = null;
             this.stableSince = null;
             this.resetCounters();
@@ -6772,14 +7028,13 @@ class ABREngine {
                 this.upgradeTrial.confirmedAt ??= now;
             } else {
                 // The request timed out or was limited by platform policy.
-                this.backOffUpgrade(now);
+                this.upgradeTrial.rejected = true;
             }
         }
         this.currentTrackId = trackId;
         this.pendingTrackId = null;
         this.pendingSince = 0;
         this.layerSettledAt = now;
-        this.arrivalFps = 0;
         this.stableSince = null;
         this.audioHealthySince = null;
         this.resetCounters();
@@ -6792,7 +7047,6 @@ class ABREngine {
     notifyLayerRendered() {
         const now = abrNow();
         this.layerSettledAt = now;
-        this.arrivalFps = 0;
         this.stableSince = null;
         this.audioHealthySince = null;
         if (this.upgradeTrial && this.upgradeTrial.confirmedAt !== null) {
@@ -6845,10 +7099,6 @@ class ABREngine {
         return this.videoTrackIds.indexOf(trackId);
     }
 
-    trackKbps(trackId) {
-        return abrTrackKbps(this.trackRegistry[trackId]);
-    }
-
     // Short side (the "p" number) of a video layer; 0 when SPS dimensions
     // have not arrived yet.
     trackShortSide(trackId) {
@@ -6886,37 +7136,10 @@ class ABREngine {
         console.log(`[ABR] Max layer height: ${next > 0 ? `${next}p` : 'unlimited'}`);
     }
 
-    // Downgrades drop two rungs at once: 1440p -> 720p and 1080p -> 360p
-    // (and 720p -> 360p when only that one rung remains). Clamp to the
-    // lowest layer. Upgrade rollback is separate and returns to the exact
-    // layer the trial came from.
-    stepDownTarget(activeIndex) {
-        if (activeIndex <= 0) return null;
-        return this.videoTrackIds[Math.max(0, activeIndex - 2)];
-    }
-
-    // Best estimate of what a layer costs, in kbps. Measured received bitrate
-    // wins once we have played the layer; otherwise the reported (approx)
-    // value, raised for a not-yet-played rung above the current layer so the
-    // known-low layerDefaults cannot make the next rung look cheap.
-    layerCostKbps(trackId, activeIndex) {
-        const measured = this.measuredKbpsByTrack[trackId] || 0;
-        if (measured > 0) return measured;
-        const reported = this.trackKbps(trackId);
-        const targetIndex = this.ladderIndex(trackId);
-        if (targetIndex > activeIndex && activeIndex >= 0) {
-            const currentMeasured = this.measuredKbpsByTrack[this.currentTrackId] || 0;
-            if (currentMeasured > 0) {
-                return Math.max(reported, currentMeasured * ABR_CFG.LAYER_BITRATE_RATIO);
-            }
-        }
-        return reported;
-    }
-
     // ── decision ────────────────────────────────────────────────────
 
     issueSwitch(target, reason, now) {
-        if (target === this.currentTrackId) {
+        if (target === this.currentTrackId && reason !== 'upgrade_rollback') {
             this.lastDecision = 'hold';
             return null;
         }
@@ -6927,7 +7150,7 @@ class ABREngine {
         this.pendingSince = now;
         this.stableSince = null;
         this.resetCounters();
-        this.lastDecision = targetIndex > fromIndex ? 'upgrade' : 'downgrade';
+        this.lastDecision = reason !== 'upgrade_rollback' && targetIndex > fromIndex ? 'upgrade' : 'downgrade';
         this.lastReason = reason;
         console.log(`[ABR] ${this.lastDecision}: ${this.currentTrackId} -> ${target} reason=${reason}`);
         return { targetTrackId: target, reason, decision: this.lastDecision };
@@ -6936,12 +7159,21 @@ class ABREngine {
     backOffUpgrade(now) {
         this.upgradeTrial = null;
         this.upgradeBackoffUntil = now + this.upgradeBackoffMs;
-        this.upgradeBackoffMs = Math.min(this.upgradeBackoffMs * 2, ABR_CFG.UPGRADE_BACKOFF_MAX_MS);
+        this.upgradeBackoffMs = this.upgradeBackoffMs === ABR_CFG.UPGRADE_BACKOFF_MS
+            ? 180000 : ABR_CFG.UPGRADE_BACKOFF_MAX_MS;
+    }
+
+    rollbackUpgrade(now = abrNow()) {
+        if (!this.upgradeTrial) return null;
+        const previous = this.upgradeTrial.from;
+        this.backOffUpgrade(now);
+        this.pendingTrackId = null;
+        this.pendingSince = 0;
+        return this.issueSwitch(previous, 'upgrade_rollback', now);
     }
 
     // While parked on the audio track, judge recovery from the audio stream:
-    // if Opus is flowing cleanly and RTT is stable (and the receiver's own
-    // capacity estimate, when present, can cover the lowest video layer),
+    // if audio is flowing cleanly and RTT is stable,
     // try that layer as a normal upgrade trial. Failing it rolls back to
     // audio and arms the usual upgrade backoff.
     evaluateAudioOnlyRecovery(s, now) {
@@ -6966,14 +7198,7 @@ class ABREngine {
             return null;
         }
         if (lowest === undefined || audioKbps <= 0 ||
-            audioLossPct > ABR_CFG.LOSS_UPGRADE_PCT || !rttStable) {
-            this.audioHealthySince = null;
-            return null;
-        }
-        const videoCost = this.trackKbps(lowest);
-        const requiredKbps = (videoCost + audioKbps) * ABR_CFG.UPGRADE_HEADROOM;
-        const knownCapacity = Number.isFinite(s.incomingKbps) && s.incomingKbps > 0;
-        if (knownCapacity && s.incomingKbps < requiredKbps) {
+            (s.protocol === 'udp' && audioLossPct > ABR_CFG.LOSS_UPGRADE_PCT) || !rttStable) {
             this.audioHealthySince = null;
             return null;
         }
@@ -6983,7 +7208,7 @@ class ABREngine {
             return null;
         }
         this.audioHealthySince = null;
-        this.upgradeTrial = { from: this.audioTrackId, target: lowest, confirmedAt: null };
+        this.upgradeTrial = { from: this.audioTrackId, fromTrack: this.trackRegistry[this.audioTrackId], target: lowest, confirmedAt: null };
         return this.issueSwitch(lowest, 'audio_recover', now);
     }
 
@@ -6991,6 +7216,21 @@ class ABREngine {
     update(s) {
         if (this.hiddenSince !== null) return null;
         const now = abrNow();
+        if (this.lastSampleAt !== null && now - this.lastSampleAt > 3000) {
+            this.stableSince = null;
+            this.audioHealthySince = null;
+            this.resetCounters();
+        }
+        this.lastSampleAt = now;
+        if (s.paused || !this.isAutoMode) {
+            this.stableSince = null;
+            this.audioHealthySince = null;
+            this.resetCounters();
+            if (this.upgradeTrial?.confirmedAt != null) this.upgradeTrial.confirmedAt = now;
+            if (this.pendingTrackId !== null) this.pendingSince = now;
+            return null;
+        }
+        if (this.upgradeTrial?.rejected) return this.rollbackUpgrade(now);
         // Latch on every high media-RTT sample, including ticks that return
         // early for a pending/settling switch: the stat panel is showing the
         // high value, so no upgrade may start until it has been low again.
@@ -7005,7 +7245,7 @@ class ABREngine {
                 this.lastDecision = 'pending';
                 return null;
             }
-            if (this.upgradeTrial) this.backOffUpgrade(now);
+            if (this.upgradeTrial) return this.rollbackUpgrade(now);
             this.pendingTrackId = null;
             this.pendingSince = 0;
         }
@@ -7013,13 +7253,6 @@ class ABREngine {
         this.lastDecision = 'hold';
         this.lastReason = '';
         this.upgradeMinFps = null;
-        if (!this.isAutoMode) {
-            this.upgradeTrial = null;
-            this.stableSince = null;
-            this.audioHealthySince = null;
-            this.resetCounters();
-            return null;
-        }
         const activeIndex = this.ladderIndex(this.currentTrackId);
         const onAudioOnly = this.audioTrackId !== null && this.currentTrackId === this.audioTrackId;
         if (this.videoTrackIds.length === 0 ||
@@ -7031,20 +7264,25 @@ class ABREngine {
             return null;
         }
         if (s.candidatePairId !== this.candidatePairId) {
+            if (this.candidatePairId !== null) this.layerSettledAt = now;
             this.candidatePairId = s.candidatePairId;
             this.rttWindow = [];
             this.stableSince = null;
+            this.audioHealthySince = null;
+            if (this.upgradeTrial?.confirmedAt != null) this.upgradeTrial.confirmedAt = now;
             this.resetCounters();
         }
-        if (now - this.layerSettledAt < ABR_CFG.LAYER_SETTLE_MS) return null;
+        if (now - this.startedAt < ABR_CFG.WARMUP_MS || now - this.layerSettledAt < ABR_CFG.LAYER_SETTLE_MS) return null;
 
         // The selected layer is still waiting for its first frame. Counting
         // that as bad media is what made a slow but successful switch cascade
         // into another switch and then audio-only.
         if (s.layerSwitchRendering) {
             this.lastDecision = 'switch_rendering';
-            this.badMediaStreak = 0;
-            this.lowFpsSeconds = 0;
+            this.resetCounters();
+            if (this.upgradeTrial && now - (this.upgradeTrial.confirmedAt ?? this.layerSettledAt) >= ABR_CFG.UPGRADE_TRIAL_MS) {
+                return this.rollbackUpgrade(now);
+            }
             return null;
         }
 
@@ -7067,47 +7305,63 @@ class ABREngine {
             }
         }
 
-        let downgradeReason = 'congestion';
-        let sustainedLowFps = false;
-        if (s.hasVideoSample) {
+        let downgradeReason = 'fps_low';
+        if (s.hasVideoSample || s.frozen) {
             const rttStable = this.rttStable(s.rttMs);
             const congested = this.rttCongested(s.rttMs);
             this.observeRTT(s.rttMs);
             const hasNominalFps = Number.isFinite(s.sourceFps) && s.sourceFps > 0;
+            if (hasNominalFps) {
+                this.nominalSourceFps = s.sourceFps;
+                this.sourceFpsReference = s.sourceFps;
+            }
             const arrivals = s.arrivalFps ?? null;
             const hasArrivals = Number.isFinite(arrivals) && arrivals > 0;
-            const sampleSeconds = Number.isFinite(s.sampleSeconds) && s.sampleSeconds > 0
+            const sampleSeconds = Number.isFinite(s.sampleSeconds) && s.sampleSeconds > 0 && s.sampleSeconds <= 3
                 ? s.sampleSeconds : 1;
             if (!hasNominalFps && hasArrivals) {
                 this.observeSourceFps(arrivals, sampleSeconds);
             } else {
                 this.resetSourceFpsWindow();
             }
-            const decodeReference = arrivals ?? s.sourceFps;
+            // Compare frame rates against the best/last known source rate, not
+            // the current (possibly already throttled) arrival rate - otherwise
+            // a permanent bandwidth drop silently lowers the bar and looks
+            // healthy instead of triggering a downgrade.
+            const upgradeReference = hasNominalFps ? s.sourceFps
+                : (this.nominalSourceFps > 0 ? this.nominalSourceFps
+                    : (this.sourceFpsReference > 0 ? this.sourceFpsReference : this.sourceFpsAverage));
+            const decodeReference = Number.isFinite(upgradeReference) && upgradeReference > 0
+                ? upgradeReference : (arrivals ?? s.sourceFps);
             const fpsLow = Number.isFinite(decodeReference) && decodeReference >= ABR_CFG.SOURCE_FPS_MIN &&
                 Number.isFinite(s.fps) && s.fps < decodeReference * ABR_CFG.FPS_LOW_RATIO;
             // TCP can queue media without reporting RTP loss. Slower frame
-            // arrivals count alongside an RTT spike on the same ICE pair.
-            const arrivalsLow = this.arrivalFps >= ABR_CFG.SOURCE_FPS_MIN &&
-                Number.isFinite(arrivals) && arrivals < this.arrivalFps * ABR_CFG.FPS_LOW_RATIO;
-            const networkBad = s.lossPct >= ABR_CFG.LOSS_SEVERE_PCT ||
-                (congested && (s.lossPct >= ABR_CFG.LOSS_DOWNGRADE_PCT || arrivalsLow));
-            // Detect a hard decode stall even without FPS metadata or a
-            // valid arrival rate, so ABR can recover before the watchdog.
-            const stalled = s.fps === 0 && s.hasVideoSample &&
-                (Number(s.videoKbps) || 0) >= ABR_CFG.STALL_VIDEO_KBPS_MIN;
-            const fastBad = networkBad || stalled || (this.upgradeTrial !== null && s.fps === 0);
-            this.badMediaStreak = fastBad ? this.badMediaStreak + 1 : 0;
+            // arrivals count alongside an RTT spike on the same ICE pair, and
+            // are also a direct congestion signal on their own (pure bandwidth
+            // throttling can drop frames without loss or an RTT spike).
+            const arrivalReference = Math.max(
+                hasNominalFps ? s.sourceFps : 0,
+                this.nominalSourceFps,
+                this.sourceFpsReference,
+                this.arrivalFps);
+            const arrivalsLow = arrivalReference >= ABR_CFG.SOURCE_FPS_MIN &&
+                Number.isFinite(arrivals) && arrivals < arrivalReference * ABR_CFG.FPS_LOW_RATIO;
+            const jitterMs = s.jitterDelayMs;
+            const growing = s.protocol === 'tcp' && Number.isFinite(jitterMs) &&
+                this.previousJitterMs !== null && jitterMs - this.previousJitterMs >= ABR_CFG.TCP_BUFFER_GROWTH_MS;
+            this.previousJitterMs = Number.isFinite(jitterMs) ? jitterMs : null;
+            this.bufferGrowthSamples = growing ? this.bufferGrowthSamples + 1 : 0;
+            const bufferBad = this.bufferGrowthSamples >= 2;
+            const loss = s.protocol === 'udp' ? s.lossPct || 0 : 0;
+            const outputLow = Number.isFinite(s.jitterOutputFps) && Number.isFinite(decodeReference) &&
+                s.jitterOutputFps < decodeReference * ABR_CFG.FPS_LOW_RATIO;
+            const stalled = s.fps === 0 || s.jitterOutputFps === 0 || s.frozen === true;
+            const abnormal = arrivalsLow || outputLow || congested || bufferBad || loss >= ABR_CFG.LOSS_DOWNGRADE_PCT;
+            const averageLow = Number.isFinite(s.statsFps) && s.statsFps < ABR_CFG.FPS_DOWNGRADE_THRESHOLD;
+            const bad = stalled || (averageLow && abnormal);
+            this.lowFpsSeconds = bad ? this.lowFpsSeconds + sampleSeconds : 0;
+            this.severeSeconds = stalled ? this.severeSeconds + sampleSeconds : 0;
             if (stalled) downgradeReason = 'decode_stall';
-
-            const upgradeReference = hasNominalFps ? s.sourceFps : this.sourceFpsAverage;
-            const lowestLayer = activeIndex === 0;
-            const lowFpsRatio = lowestLayer ? ABR_CFG.FPS_AUDIO_ONLY_RATIO : ABR_CFG.FPS_AVERAGE_LOW_RATIO;
-            const lowFpsDuration = lowestLayer ? ABR_CFG.FPS_AUDIO_ONLY_SECONDS : ABR_CFG.FPS_DOWNGRADE_SECONDS;
-            const averageLow = upgradeReference >= ABR_CFG.SOURCE_FPS_MIN &&
-                Number.isFinite(s.statsFps) && s.statsFps < upgradeReference * lowFpsRatio;
-            this.lowFpsSeconds = averageLow ? this.lowFpsSeconds + sampleSeconds : 0;
-            sustainedLowFps = this.lowFpsSeconds >= lowFpsDuration;
             // Let the current layer qualify more readily, while requiring the
             // higher layer to pass the existing, stricter confirmation check.
             const recoveringVideo = this.upgradeTrial?.from === this.audioTrackId && this.audioTrackId !== null;
@@ -7115,36 +7369,26 @@ class ABREngine {
                 ? ABR_CFG.UPGRADE_TRIAL_FPS_TOLERANCE
                 : Math.min(ABR_CFG.UPGRADE_FPS_TOLERANCE,
                     Math.max(ABR_CFG.UPGRADE_TRIAL_FPS_TOLERANCE, upgradeReference * 0.2));
-            this.upgradeMinFps = upgradeReference === null ? null :
-                (recoveringVideo ? upgradeReference * ABR_CFG.FPS_AUDIO_ONLY_RATIO : upgradeReference - fpsTolerance);
+            this.upgradeMinFps = Number.isFinite(upgradeReference) && upgradeReference > 0
+                ? (recoveringVideo ? upgradeReference * 0.5 : upgradeReference - fpsTolerance)
+                : null;
             const decodeCaughtUp = this.upgradeMinFps !== null && Number.isFinite(s.statsFps) &&
                 s.statsFps > 0 && s.statsFps >= this.upgradeMinFps;
             // A short decode dip interrupts the healthy streak for upgrades.
             // Downgrading for low FPS requires a persistently low average.
-            const healthy = decodeCaughtUp && (!fpsLow || recoveringVideo) && !fastBad && rttStable &&
-                s.lossPct <= ABR_CFG.LOSS_UPGRADE_PCT;
+            const healthy = decodeCaughtUp && (!fpsLow || recoveringVideo) && !stalled &&
+                !abnormal && rttStable && loss <= ABR_CFG.LOSS_UPGRADE_PCT;
             if (healthy) {
-                this.softUpgradeMisses = 0;
                 this.goodMediaStreak++;
                 this.stableSince ??= now;
                 if (arrivals >= ABR_CFG.SOURCE_FPS_MIN) {
                     const previous = this.arrivalFps || arrivals;
                     this.arrivalFps = previous * 0.8 + arrivals * 0.2;
                 }
-                if (s.videoKbps > 0) {
-                    const measured = this.measuredKbpsByTrack[this.currentTrackId] || s.videoKbps;
-                    this.measuredKbpsByTrack[this.currentTrackId] = measured * 0.8 + s.videoKbps * 0.2;
-                }
             } else {
                 this.goodMediaStreak = 0;
-                // One mildly lossy or jittery stats interval can happen on an
-                // otherwise healthy stream. Keep the observation window, but
-                // require a fresh healthy streak before trying the next layer.
-                const softMiss = decodeCaughtUp && !fastBad && s.lossPct < ABR_CFG.LOSS_DOWNGRADE_PCT;
-                if (!softMiss || ++this.softUpgradeMisses > ABR_CFG.UPGRADE_SOFT_MISS_TOLERANCE) {
-                    this.stableSince = null;
-                }
-                this.lastReason = fastBad ? downgradeReason : (fpsLow || averageLow) ? 'fps_low'
+                this.stableSince = null;
+                this.lastReason = bad ? downgradeReason : (fpsLow || averageLow) ? 'fps_low'
                     : upgradeReference === null ? 'no_source_fps'
                     : !Number.isFinite(s.statsFps) ? 'collecting_decoded_fps'
                     : !decodeCaughtUp ? 'decode_below_source' : !rttStable ? 'rtt_unstable' : 'packet_loss';
@@ -7155,25 +7399,22 @@ class ABREngine {
             this.lastReason = 'no_video_sample';
         }
 
-        const fastDowngrade = this.badMediaStreak >= ABR_CFG.BAD_MEDIA_CONFIRMATIONS;
-        const mediaBad = fastDowngrade || sustainedLowFps;
+        const heavyStall = this.severeSeconds > ABR_CFG.HEAVY_STALL_SECONDS ||
+            Math.min(s.freezeSeconds || 0, (now - this.layerSettledAt) / 1000) > ABR_CFG.HEAVY_STALL_SECONDS;
+        const mediaBad = this.lowFpsSeconds >= ABR_CFG.FPS_DOWNGRADE_SECONDS;
         if (this.upgradeTrial) {
             // An upgrade trial on a link that is already this slow cannot be
             // confirmed; return to the exact pre-trial layer and back off.
             if (Number(s.rttMs) > ABR_CFG.RTT_UPGRADE_BLOCK_MS ||
                 now < this.rttBlockedUntil) {
-                const previous = this.upgradeTrial.from;
-                this.backOffUpgrade(now);
-                return this.issueSwitch(previous, 'upgrade_rollback', now);
+                return this.rollbackUpgrade(now);
             }
             const since = now - this.upgradeTrial.confirmedAt;
             const healthy = this.goodMediaStreak >= ABR_CFG.GOOD_MEDIA_CONFIRMATIONS;
-            if (mediaBad || (since >= ABR_CFG.UPGRADE_TRIAL_MAX_MS && !healthy)) {
-                const previous = this.upgradeTrial.from;
-                this.backOffUpgrade(now);
-                return this.issueSwitch(previous, 'upgrade_rollback', now);
+            if (mediaBad || heavyStall || (since >= ABR_CFG.UPGRADE_TRIAL_MS && !healthy)) {
+                return this.rollbackUpgrade(now);
             }
-            if (since >= ABR_CFG.UPGRADE_TRIAL_MIN_MS && healthy) {
+            if (since >= ABR_CFG.UPGRADE_TRIAL_MS && healthy) {
                 this.upgradeTrial = null;
                 this.upgradeBackoffMs = ABR_CFG.UPGRADE_BACKOFF_MS;
                 this.lastDecision = 'upgrade_confirmed';
@@ -7184,20 +7425,16 @@ class ABREngine {
             // Give each trial its own observation period before another step.
             return null;
         }
-        if (mediaBad) {
+        if (mediaBad || heavyStall) {
             if (activeIndex > 0) {
-                // A sustained FPS dip on an established layer starts a fresh
-                // observation on the lower layer. Backoff is for failed
-                // trials and fast downgrades due to stalls or congestion.
-                if (fastDowngrade) this.backOffUpgrade(now);
-                const target = fastDowngrade ? this.stepDownTarget(activeIndex) : this.videoTrackIds[activeIndex - 1];
-                return this.issueSwitch(target, fastDowngrade ? downgradeReason : 'fps_low', now);
+                const target = this.videoTrackIds[heavyStall ? 0 : activeIndex - 1];
+                return this.issueSwitch(target, heavyStall ? 'heavy_stall' : downgradeReason, now);
             }
             // Even the lowest video layer is unhealthy: park on audio. The
             // existing upgrade backoff was meant for video trials, so clear
             // it here; if the eventual audio -> video trial fails, that path
             // arms a fresh backoff itself.
-            if (this.audioTrackId !== null) {
+            if (heavyStall && this.audioTrackId !== null) {
                 this.audioHealthySince = null;
                 // The backoff was for video upgrades; do not let it keep us
                 // on audio after the audio stream itself has recovered.
@@ -7239,17 +7476,13 @@ class ABREngine {
             return null;
         }
 
-        const videoCost = this.layerCostKbps(target, activeIndex);
-        const requiredKbps = (videoCost + Math.max(0, s.audioKbps || 0)) * ABR_CFG.UPGRADE_HEADROOM;
-        const hasHeadroom = videoCost > 0 && s.incomingKbps >= requiredKbps;
-        const stableMs = hasHeadroom ? ABR_CFG.UPGRADE_WITH_ESTIMATE_MS : ABR_CFG.UPGRADE_STABLE_MS;
-        if (now - this.stableSince < stableMs) {
+        if (now - this.stableSince < ABR_CFG.UPGRADE_STABLE_MS) {
             this.lastReason = 'observing_stable_playback';
             return null;
         }
 
-        this.upgradeTrial = { from: this.currentTrackId, target, confirmedAt: null };
-        return this.issueSwitch(target, hasHeadroom ? 'receiver_capacity' : 'stable_playback', now);
+        this.upgradeTrial = { from: this.currentTrackId, fromTrack: this.trackRegistry[this.currentTrackId], target, confirmedAt: null };
+        return this.issueSwitch(target, 'stable_playback', now);
     }
 }
 

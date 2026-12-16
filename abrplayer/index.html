@@ -7,7 +7,7 @@
     <title>WebRTC Player(tencent)</title>
     <link rel="icon" href="./favicon.ico">
     <link type="text/css" rel="stylesheet" href="./css/materialize.min.css">
-  <link type="text/css" rel="stylesheet" href="./css/main.css?v=1.0.27">
+  <link type="text/css" rel="stylesheet" href="./css/main.css?v=1.0.29">
   </head>
   <body>
     <link href="https://fonts.googleapis.com/icon?family=Material+Icons" rel="stylesheet">
@@ -32,139 +32,12 @@
       <div id="timestamp"></div>
       <div id="recordStatus" class="record-status" style="display:none;">閳?REC 00:00/01:00</div>
       <div class="card-panel grey lighten-5 z-depth-1 player-card">
-        <div class="row">
-          <!-- <div class="col s12">
-            <span class="new badge hide orange" data-badge-caption="" id="tbsInfo"></span>
-            <span class="new badge hide" data-badge-caption="" id="h264Support"></span>
-            <span class="new badge hide" data-badge-caption="" id="webrtcSupport"></span>
-          </div> -->
-          
-          <div class="selector-row" id="autoSelectorRow">
-            <!-- selectors -->
-            <div class="input-field selector-field selector-field-cdn">
-              <select id="cdn-line-select">
-                <option value="auto" selected>Auto</option>
-                <option value="tencent">tencent</option>
-                <option value="ppcdn">ppcdn</option>
-              </select>
-              <label>CDN</label>
-            </div>
-
-            <div class="input-field selector-field selector-field-protocol">
-              <select id="protocol-select">
-                <option value="webrtc" selected>WebRTC</option>
-                <option value="http-flv">HTTP-FLV</option>
-                <option value="hls">HLS</option>
-              </select>
-              <label for="protocol-select">Protocol</label>
-            </div>
-
-            <div class="input-field selector-field selector-field-site">
-              <select id="stream-select">
-                <option value="" selected>loading...</option>
-              </select>
-              <label>Studio</label>
-            </div>
-
-            <div class="input-field selector-field selector-field-view">
-              <select id="view-select">
-                <option value="fwh" selected>fwh</option>
-                <option value="fwv">fwv</option>
-              </select>
-              <label>View</label>
-            </div>
-
-            <div class="input-field selector-field selector-field-quality">
-              <select id="quality-select">
-                <option value="auto" selected>auto</option>
-                <option value="original">Original</option>
-                <option value="high">High</option>
-                <option value="standard">Standard</option>
-                <option value="economic">Economic</option>
-                <option value="bottom">audio</option>
-              </select>
-              <label>Quality</label>
-            </div>
-
-          </div>
-
-          <div class="selector-row" id="manualSelectorRow" style="display:none;">
-            <div class="input-field selector-field selector-field-cdn">
-              <select id="cdn-line-select-manual">
-                <option value="tencent" selected>tencent</option>
-                <option value="ppcdn">ppcdn</option>
-              </select>
-              <label>CDN</label>
-            </div>
-
-            <div class="input-field selector-field selector-field-protocol">
-              <select id="manual-protocol-select">
-                <option value="webrtc" selected>WebRTC</option>
-                <option value="http-flv">HTTP-FLV</option>
-                <option value="hls">HLS</option>
-              </select>
-              <label for="manual-protocol-select">Protocol</label>
-            </div>
-
-            <div class="input-field selector-field manual-path-field">
-              <input id="manual-path" type="text" value="live/demo1-fwh-tst" placeholder="live/demo1-fwh-tst">
-              <label for="manual-path">Stream</label>
-            </div>
-
-            <div class="input-field selector-field selector-field-quality">
-              <select id="manual-quality-select">
-                <option value="auto" selected>auto</option>
-                <option value="original">Original</option>
-                <option value="high">High</option>
-                <option value="standard">Standard</option>
-                <option value="economic">Economic</option>
-                <option value="bottom">audio</option>
-              </select>
-              <label>Quality</label>
-            </div>
-          </div>
-
-
-
-          <div class="input-field col s12 webrtc-field">
-            <input id="webrtc" class="validate" type="text" placeholder="webrtc://">
-          </div>
-
-          <div class="col s12 button-group center-align player-actions">
-            <a id="startPlay" class="waves-effect waves-light btn-small">
-              <i class="material-icons">play_arrow</i>
-            </a>
-            <!-- <a id="pausePlay" class="waves-effect waves-light btn-small red">pause</a> -->
-            <a id="stopPlay" class="waves-effect waves-light btn-small red">stop</a>
-            <!-- <a id="destroyPlayer" class="waves-effect waves-light btn-small red">destroy</a> -->
-            <!-- <a id="pausePlay" class="waves-effect waves-light btn-small light-blue lighten-1">pause</a> -->
-            <!-- <a id="resumePlay" class="waves-effect waves-light btn-small light-blue lighten-1">resume</a> -->
-            <a id="mutePlay" class="waves-effect waves-light btn-small light-blue lighten-1 tooltipped" data-tooltip="Mute / unmute">
-              <i class="material-icons">volume_up</i>
-            </a>
-            <label class="player-volume" for="playerVolume" aria-label="Volume">
-              <input id="playerVolume" type="range" min="0" max="100" step="1" value="100" aria-label="Volume">
-              <output id="playerVolumeValue" for="playerVolume">100%</output>
-            </label>
-            <!-- <a id="unmutePlay" class="waves-effect waves-light btn-small light-blue lighten-1">unmute</a> -->
-            <!-- <a id="showControls" class="waves-effect waves-light btn-small light-blue lighten-1">闁哄嫬澧介妵姘跺箳瑜屽▎?/a> -->
-            <!-- <a id="hideControls" class="waves-effect waves-light btn-small light-blue lighten-1">闂傚懏鍔樺Λ宀勫箳瑜屽▎?/a> -->
-            <a id="snapshotPlay" class="waves-effect waves-light btn-small blue lighten-1 tooltipped" data-tooltip="Screenshot & download">
-              <i class="material-icons">photo_camera</i>
-            </a>
-            <a id="recordPlay" class="waves-effect waves-light btn-small red lighten-1 tooltipped" data-tooltip="Record video (see admin for max duration)">
-              <i class="material-icons">fiber_manual_record</i>
-            </a>
-            <a id="showStat" class="waves-effect waves-light btn-small orange lighten-1">stat</a>
-            <a id="enterFullScreen" class="waves-effect waves-light btn-small light-blue lighten-1">
-              <i class="material-icons">fullscreen</i>
-            </a>
-          </div>
-          <div class="col s12 live-stage">
+        <div class="row player-layout">
+          <div class="live-stage">
             <div class="video" id="local-video">
               <video id="tx-player" playsinline webkit-playsinline></video>
               <div class="stat-info">
-                <i class="close-icon"></i>
+                <button type="button" class="close-icon" aria-label="Close statistics"></button>
                 <ul class="stat">
                   No data available
                 </ul>
@@ -172,8 +45,123 @@
             </div>
             <div id="ppcdn-player" hidden></div>
             <div id="live-preview" hidden></div>
-            <div id="autoplay-blocked" class="autoplay-blocked" hidden>
-              <button type="button" class="autoplay-resume-button" aria-label="播放视频"></button>
+          </div>
+          <div class="playback-panel">
+            <div class="player-actions" role="group" aria-label="Playback controls">
+              <button type="button" id="startPlay" class="waves-effect btn-small" aria-label="Play" title="Play">
+                <i class="material-icons" aria-hidden="true">play_arrow</i>
+              </button>
+              <button type="button" id="stopPlay" class="waves-effect btn-small" aria-label="Stop" title="Stop">
+                <i class="material-icons" aria-hidden="true">stop</i>
+              </button>
+              <button type="button" id="mutePlay" class="waves-effect btn-small" aria-label="Mute or unmute" title="Mute or unmute">
+                <i class="material-icons" aria-hidden="true">volume_up</i>
+              </button>
+              <button type="button" id="snapshotPlay" class="waves-effect btn-small" aria-label="Save screenshot" title="Save screenshot">
+                <i class="material-icons" aria-hidden="true">photo_camera</i>
+              </button>
+              <button type="button" id="recordPlay" class="waves-effect btn-small" aria-label="Record video" title="Record video" data-tooltip="Record video">
+                <i class="material-icons" aria-hidden="true">fiber_manual_record</i>
+              </button>
+              <button type="button" id="showStat" class="waves-effect btn-small" aria-label="Playback statistics" title="Playback statistics">
+                <i class="material-icons" aria-hidden="true">bar_chart</i>
+              </button>
+              <button type="button" id="enterFullScreen" class="waves-effect btn-small" aria-label="Fullscreen" title="Fullscreen">
+                <i class="material-icons" aria-hidden="true">fullscreen</i>
+              </button>
+              <label class="player-volume" for="playerVolume">
+                <span>Volume</span>
+                <input id="playerVolume" type="range" min="0" max="100" step="1" value="100">
+                <output id="playerVolumeValue" for="playerVolume">100%</output>
+              </label>
+            </div>
+            <div class="selector-row" id="autoSelectorRow">
+              <!-- selectors -->
+              <div class="input-field selector-field selector-field-cdn">
+                <select id="cdn-line-select" class="browser-default">
+                  <option value="auto" selected>Auto</option>
+                  <option value="tencent">tencent</option>
+                  <option value="ppcdn">ppcdn</option>
+                </select>
+                <label for="cdn-line-select">CDN</label>
+              </div>
+
+              <div class="input-field selector-field selector-field-protocol">
+                <select id="protocol-select" class="browser-default">
+                  <option value="webrtc" selected>WebRTC</option>
+                  <option value="http-flv">HTTP-FLV</option>
+                  <option value="hls">HLS</option>
+                </select>
+                <label for="protocol-select">Protocol</label>
+              </div>
+
+              <div class="input-field selector-field selector-field-site">
+                <select id="stream-select" class="browser-default">
+                  <option value="" selected>loading...</option>
+                </select>
+                <label for="stream-select">Studio</label>
+              </div>
+
+              <div class="input-field selector-field selector-field-view">
+                <select id="view-select" class="browser-default">
+                  <option value="fwh" selected>fwh</option>
+                  <option value="fwv">fwv</option>
+                </select>
+                <label for="view-select">View</label>
+              </div>
+
+              <div class="input-field selector-field selector-field-quality">
+                <select id="quality-select" class="browser-default">
+                  <option value="auto" selected>auto</option>
+                  <option value="original">Original</option>
+                  <option value="high">High</option>
+                  <option value="standard">Standard</option>
+                  <option value="economic">Economic</option>
+                  <option value="bottom">audio</option>
+                </select>
+                <label for="quality-select">Quality</label>
+              </div>
+
+            </div>
+
+            <div class="selector-row" id="manualSelectorRow" style="display:none;">
+              <div class="input-field selector-field selector-field-cdn">
+                <select id="cdn-line-select-manual" class="browser-default">
+                  <option value="tencent" selected>tencent</option>
+                  <option value="ppcdn">ppcdn</option>
+                </select>
+                <label for="cdn-line-select-manual">CDN</label>
+              </div>
+
+              <div class="input-field selector-field selector-field-protocol">
+                <select id="manual-protocol-select" class="browser-default">
+                  <option value="webrtc" selected>WebRTC</option>
+                  <option value="http-flv">HTTP-FLV</option>
+                  <option value="hls">HLS</option>
+                </select>
+                <label for="manual-protocol-select">Protocol</label>
+              </div>
+
+              <div class="input-field selector-field manual-path-field">
+                <input id="manual-path" type="text" value="live/demo1-fwh-tst" placeholder="live/demo1-fwh-tst" autocapitalize="none" spellcheck="false">
+                <label for="manual-path">Stream</label>
+              </div>
+
+              <div class="input-field selector-field selector-field-quality">
+                <select id="manual-quality-select" class="browser-default">
+                  <option value="auto" selected>auto</option>
+                  <option value="original">Original</option>
+                  <option value="high">High</option>
+                  <option value="standard">Standard</option>
+                  <option value="economic">Economic</option>
+                  <option value="bottom">audio</option>
+                </select>
+                <label for="manual-quality-select">Quality</label>
+              </div>
+            </div>
+
+            <div class="input-field webrtc-field">
+              <input id="webrtc" type="text" aria-label="Playback URL" placeholder="webrtc://" spellcheck="false">
             </div>
           </div>
         </div>
@@ -354,7 +342,7 @@ frame.contentWindow.postMessage({
             <thead><tr><th>Event</th><th>Fields</th><th>Description</th></tr></thead>
             <tbody>
               <tr><td><code>onSuccess</code></td><td><code>requestId</code>, <code>trigger</code>, <code>stream</code>, <code>streamSource</code>, <code>quality</code>, <code>resolution</code>, <code>codec</code>, <code>loadTimeMs</code>, <code>site</code>, <code>view</code>, <code>cdn</code>; when blocked: <code>autoplayBlocked</code>, <code>playbackStarted</code></td><td>Playback started, or autoplay was blocked and the game may enter with the live preview loading. The blocked result has <code>autoplayBlocked: true</code> and <code>playbackStarted: false</code>. Emitted once per attempt.</td></tr>
-              <tr><td><code>onAutoplayBlocked</code></td><td><code>requestId</code>, <code>trigger</code>, <code>stream</code>, <code>reason</code></td><td>The browser requires a tap to play, such as Safari in Low Power Mode. The same request also gets <code>onSuccess</code> for game entry; tapping retries video playback without a second success event.</td></tr>
+              <tr><td><code>onAutoplayBlocked</code></td><td><code>requestId</code>, <code>trigger</code>, <code>stream</code>, <code>reason</code></td><td>The browser blocked autoplay, such as Safari in Low Power Mode. The same request also gets <code>onSuccess</code> for game entry; playback recovers silently through the muted retry or the next gesture without a prompt or a second success event.</td></tr>
               <tr><td><code>onError</code></td><td><code>requestId</code>, <code>trigger</code>, <code>phase</code>, <code>reason</code>, <code>message</code>, optional <code>code</code> / <code>stream</code></td><td>Playback could not start (no URL, init/play failure, fatal player error) or a control command failed (<code>phase: 'command'</code>). Fires at most once per attempt, including a 20s no-first-frame timeout.</td></tr>
               <tr><td><code>onMute</code></td><td><code>muted</code></td><td>Mute state changed (command or player button). When the player starts with <code>muted=1</code>, the initial muted state is also emitted once the control channel is ready.</td></tr>
             </tbody>
@@ -385,12 +373,12 @@ frame.contentWindow.postMessage({
     <script src="./js/view.js"></script>
     
     <script src="./js/v3/utils.js?v=1.0.43"></script>
-    <script src="./js/v3/webrtc-presentation.js?v=1.0.2"></script>
-    <script src="./js/v3/abrplayer.js?v=1.5.30"></script>
-    <script src="./js/ppcdn/ppcdn.js?v=1.0.78"></script>
-    <script src="./js/v3/http-stream.js?v=1.0.2"></script>
+    <script src="./js/v3/webrtc-presentation.js?v=1.0.3"></script>
+    <script src="./js/v3/abrplayer.js?v=1.5.34"></script>
+    <script src="./js/ppcdn/ppcdn.js?v=1.0.80"></script>
+    <script src="./js/v3/http-stream.js?v=1.0.3"></script>
     <script src="./js/v3/live-preview.js?v=5"></script>
-    <script src="./js/v3/main.js?v=1.0.65"></script>
+    <script src="./js/v3/main.js?v=1.0.70"></script>
 
     <!-- <script src="./js/main-v1.0.3.js"></script> -->
   </body>

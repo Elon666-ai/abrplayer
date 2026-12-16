@@ -89,6 +89,25 @@ function useMediaStats(run) {
   `);
 }
 
+test('Tencent Auto clamps remembered quality to 720p to 1080p', () => {
+  const run = loadAbr();
+  assert.equal(run("document.cookie = 'phil_abr_restart_quality=economic'; pickInitialAutoStream(savedAbrStartQuality())"), 'demo1-fwv_standard');
+  run("rememberAbrPlaybackQuality('demo1-fwv_audio')");
+  assert.match(run('document.cookie'), /phil_abr_restart_quality=bottom/);
+  assert.equal(run('pickInitialAutoStream(savedAbrStartQuality())'), 'demo1-fwv_standard');
+  run("rememberAbrPlaybackQuality('demo1-fwv_high')");
+  assert.equal(run('pickInitialAutoStream(savedAbrStartQuality())'), 'demo1-fwv_high');
+  run("rememberAbrPlaybackQuality('demo1-fwv')");
+  assert.equal(run('pickInitialAutoStream(savedAbrStartQuality())'), 'demo1-fwv_high');
+  assert.equal(run('ABRState.lowPowerMode = true; pickInitialAutoStream(savedAbrStartQuality())'), 'demo1-fwv_standard');
+});
+
+test('Tencent Auto does not start outside its quality range when both startup rungs are missing', () => {
+  const run = loadAbr();
+  run("setStreamLadder('demo1-fwv', { original: 'demo1-fwv', economic: 'demo1-fwv_economic' })");
+  assert.equal(run('pickInitialAutoStream()'), null);
+});
+
 test('an automatic upgrade uses the backend URL when its stream name differs from the logical rung', async () => {
   const run = loadAbr();
   await run("safeSwitchToStream('demo1-fwv_high', 'upgrade')");

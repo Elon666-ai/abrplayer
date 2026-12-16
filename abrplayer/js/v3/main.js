@@ -96,10 +96,6 @@ function syncProtocolSelects() {
     const select = document.getElementById(id);
     if (!select) continue;
     select.value = pageProtocol;
-    if (typeof M !== 'undefined') {
-      M.FormSelect.getInstance(select)?.destroy();
-      M.FormSelect.init(select);
-    }
   }
   const address = document.getElementById('webrtc');
   const example = pageProtocol === 'hls' ? 'https://…/stream.m3u8' : 'https://…/stream.flv';
@@ -423,11 +419,12 @@ function emitEmbedEvent(type, extra) {
    Every playback attempt gets a request id. When the stream actually starts
    the player emits 'onSuccess'; when it cannot start (missing URL, player
    init/play failure, fatal error, or no first frame before the timeout) it
-   emits 'onError'. If the browser requires a tap, it emits
+   emits 'onError'. If the browser blocks autoplay, it emits
    'onAutoplayBlocked' and also reports 'onSuccess' so the parent can enter
    while the live preview is loading. That success has autoplayBlocked: true
-   and playbackStarted: false; a later tap does not send a second success for
-   the same request. Mute changes emit 'onMute'. */
+   and playbackStarted: false; playback recovers silently (muted retry or the
+   next gesture) without a second success for the same request. Mute changes
+   emit 'onMute'. */
 
 const PLAY_RESULT_TIMEOUT_MS = 20000;
 const PPCDN_RESULT_TIMEOUT_MS = 30000;
@@ -679,11 +676,6 @@ function setQualitySelectValue(quality) {
   const select = document.getElementById('quality-select');
   if (!select) return;
   select.value = quality;
-  if (typeof M !== 'undefined') {
-    const inst = M.FormSelect.getInstance(select);
-    if (inst) inst.destroy();
-    M.FormSelect.init(select);
-  }
 }
 
 async function applyEmbedCommand(command) {
@@ -838,6 +830,7 @@ async function refreshQualityLevels() {
 async function populateStreamSelect(siteName, viewName) {
   pageSiteName = normalizeSiteName(siteName);
   pageViewName = normalizeViewName(viewName);
+  updateCanvasProfile(streamBaseNameForSiteView(pageSiteName, pageViewName));
   await refreshQualityLevels();
 
   const select = document.getElementById('stream-select');
@@ -848,13 +841,6 @@ async function populateStreamSelect(siteName, viewName) {
     select.add(new Option(site.label, site.name, false, site.name === pageSiteName));
   }
   select.value = pageSiteName;
-
-  if (typeof M !== 'undefined') {
-    const inst = M.FormSelect.getInstance(select);
-    if (inst) inst.destroy();
-    M.FormSelect.init(select);
-  }
-
   populateViewSelect();
   populateQualitySelect();
 }
@@ -864,11 +850,6 @@ function syncCdnSelectValue() {
     const select = document.getElementById(id);
     if (!select) return;
     select.value = id === 'cdn-line-select' ? pageCdnChoice : pageCdnLine;
-    if (typeof M !== 'undefined') {
-      const inst = M.FormSelect.getInstance(select);
-      if (inst) inst.destroy();
-      M.FormSelect.init(select);
-    }
   });
 }
 
@@ -928,24 +909,10 @@ function populateViewSelect() {
   }
   select.value = pageViewName;
 
-  if (typeof M !== 'undefined') {
-    const inst = M.FormSelect.getInstance(select);
-    if (inst) inst.destroy();
-    M.FormSelect.init(select);
-  }
 }
 
 function resetPpcdnQualitySelect(select) {
-  // The pplayer SDK drives #quality-select as a plain native <select> (it
-  // rewrites innerHTML + value on TRACKS_INFO). Materialize hides native
-  // selects globally (select{display:none}), so drop the wrapper and mark it
-  // browser-default so the SDK can manipulate it directly. The tencent line
-  // removes this class and re-inits Materialize in populateQualitySelect().
-  if (typeof M !== 'undefined') {
-    const inst = M.FormSelect.getInstance(select);
-    if (inst) inst.destroy();
-  }
-  select.classList.add('browser-default');
+  // The SDK replaces these options when it receives TRACKS_INFO.
   select.innerHTML = '';
   const isHttpStream = pageProtocol !== 'webrtc';
   select.add(new Option(isHttpStream ? 'Source' : 'Auto (ABR)', 'auto', true, true));
@@ -967,7 +934,6 @@ function populateQualitySelect() {
 
   const wanted = normalizeQualityChoice(getCookie('phil_quality_choice') || select.value || 'auto');
   const current = choices.includes(wanted) ? wanted : 'auto';
-  select.classList.remove('browser-default');
   select.disabled = false;
   select.innerHTML = '';
   for (const value of choices) {
@@ -975,11 +941,6 @@ function populateQualitySelect() {
   }
   select.value = current;
 
-  if (typeof M !== 'undefined') {
-    const inst = M.FormSelect.getInstance(select);
-    if (inst) inst.destroy();
-    M.FormSelect.init(select);
-  }
 }
 
 function selectedQualityLevel() {
@@ -995,7 +956,6 @@ function populateManualQualitySelect() {
   }
 
   const current = normalizeQualityChoice(getCookie('phil_manual_quality_choice') || select.value || 'auto');
-  select.classList.remove('browser-default');
   select.disabled = false;
   select.innerHTML = '';
   for (const value of ['auto', 'original', 'high', 'standard', 'economic', 'bottom']) {
@@ -1003,11 +963,6 @@ function populateManualQualitySelect() {
   }
   select.value = current;
 
-  if (typeof M !== 'undefined') {
-    const inst = M.FormSelect.getInstance(select);
-    if (inst) inst.destroy();
-    M.FormSelect.init(select);
-  }
 }
 
 function selectedManualQualityLevel() {
@@ -1047,25 +1002,11 @@ function previewGridStreamForQuality(quality) {
   return streamForQualityLevel(quality);
 }
 
-// Auto mode starts from the quality the viewer last watched, if the ABR saved
-// one (never 1440p or audio-only, see savedAbrStartQuality). Without a saved
-// value it keeps the historical 720p fast start.
-function pickInitialAutoStream(preferredQuality) {
-  // Saving power: a remembered 1080p start is not worth the decode cost on a
-  // low battery, and the ABR would stop climbing there anyway.
-  if (preferredQuality && ABRState.lowPowerMode
-      && getQualityRank(preferredQuality) > getQualityRank(CONFIG.LOW_POWER_MAX_QUALITY)) {
-    preferredQuality = CONFIG.LOW_POWER_MAX_QUALITY;
-  }
-  if (preferredQuality) {
-    const preferred = getPreferredStreamForQuality(preferredQuality);
-    if (preferred) return preferred;
-  }
-  return getPreferredStreamForQuality('standard')
-    || getPreferredStreamForQuality('original')
-    || getPreferredStreamForQuality('high')
-    || getPreferredStreamForQuality('economic')
-    || CONFIG.DEFAULT_FALLBACK_STREAM;
+function pickInitialAutoStream(preferredQuality = savedAbrStartQuality()) {
+  const standard = getPreferredStreamForQuality('standard');
+  const high = ABRState.lowPowerMode && CONFIG.LOW_POWER_MAX_QUALITY === 'standard'
+    ? null : getPreferredStreamForQuality('high');
+  return preferredQuality === 'high' ? high || standard : standard || high;
 }
 
 let autoPreviewRequestId = 0;
@@ -1113,11 +1054,6 @@ function syncStreamSelectValue(streamName) {
   const siteName = normalizeSiteName(streamName || pageSiteName);
   if ([...select.options].some(option => option.value === siteName)) {
     select.value = siteName;
-    if (typeof M !== 'undefined') {
-      const inst = M.FormSelect.getInstance(select);
-      if (inst) inst.destroy();
-      M.FormSelect.init(select);
-    }
   }
 }
 
@@ -1127,11 +1063,6 @@ function syncViewSelectValue(viewName) {
   const selectedView = normalizeViewName(viewName || pageViewName);
   if ([...select.options].some(option => option.value === selectedView)) {
     select.value = selectedView;
-    if (typeof M !== 'undefined') {
-      const inst = M.FormSelect.getInstance(select);
-      if (inst) inst.destroy();
-      M.FormSelect.init(select);
-    }
   }
 }
 
@@ -1288,6 +1219,10 @@ async function startSiteAbr(siteName) {
 
   const restartQuality = savedAbrStartQuality();
   const pick = pickInitialAutoStream(restartQuality);
+  if (!pick) {
+    notifyPlayFailure({ reason: 'no-url', message: 'no eligible 720p or 1080p auto start stream' });
+    return;
+  }
 
   ABRState.currentStream = pick;
   syncStreamSelectValue(pick);
@@ -1645,7 +1580,7 @@ async function startHttpStream(manual) {
     reattachFrozenFrame();
     if (audioOnly) renderAudioFallbackSnapshot(stream);
     const playbackInfo = { stream, streamSource: stream, quality, audioOnly };
-    const stats = { connectionType, edgeNodeName, stallCount: 0 };
+    const stats = { connectionType, edgeNodeName, stallCount: 0, iceConnection: 'TCP' };
     const sampleFps = createPlaybackFpsSampler();
     const lowFpsStall = createLowFpsStallTracker();
     showPlayStats(stats);
@@ -1654,7 +1589,6 @@ async function startHttpStream(manual) {
       protocol, url, audioOnly,
       onPlaying(first) {
         if (!isCurrent()) return;
-        hideAutoplayBlockedPrompt();
         startPlayDurationReporting(url);
         if (!first) return;
         const loadTimeMs = Date.now() - startedAt;
@@ -1697,13 +1631,13 @@ async function startHttpStream(manual) {
         showPlayStats(stats);
       },
       onBlocked(resume) {
-        const prompt = document.getElementById('autoplay-blocked');
-        if (prompt) {
-          const button = prompt.querySelector('button');
-          if (button) button.onclick = resume;
-          prompt.hidden = false;
-        }
         notifyAutoplayBlocked(playbackInfo);
+        // Recover silently: retry muted once, then let the HTTP player schedule
+        // gesture/timer retries without showing a prompt.
+        if (!playerMuted && typeof setPlayerMuted === 'function') {
+          setPlayerMuted(true);
+          resume();
+        }
       },
       onError: fail,
     });
@@ -1901,60 +1835,8 @@ async function startPpcdnQuality() {
   await startPpcdnStream(ppcdnBaseStream());
 }
 
-// --- ppcdn session recovery after backgrounding -----------------------------
-// The SDK's control WebSocket lives inside the vendored player and is not
-// exposed; its state is mirrored on the hidden #wsStatus dot (`ws-connected` /
-// `ws-disconnected`). Backgrounding the page/app can cost the session: the
-// server-side WS drops (its 30s ping/35s pong deadline) and, if the Edge also
-// loses the WHEP session, the SDK waits for its reader to fail before it
-// rebuilds - with a long audio-only detour in between. On the way back to the
-// foreground, rebuild the session as soon as the control channel is known dead.
-let ppcdnHiddenAt = 0;
-let ppcdnSessionRebuildAt = 0;
-
-function ppcdnControlChannelConnected() {
-  const dot = document.getElementById('wsStatus');
-  if (!dot) return true; // SDK UI not mounted: nothing to judge
-  return dot.classList.contains('ws-connected')
-    && !dot.classList.contains('ws-disconnected');
-}
-
-function rebuildPpcdnSessionAfterVisibility() {
-  if (pageCdnLine !== 'ppcdn' || pageProtocol !== 'webrtc') return;
-  if (!window.PpcdnPlayer || typeof window.PpcdnPlayer.isActive !== 'function'
-      || !window.PpcdnPlayer.isActive()) return;
-  if (pageEmbeddedMode && pagePreviewMode === 'grid') return;
-  if (ppcdnControlChannelConnected()) return;
-  const now = Date.now();
-  if (now - ppcdnSessionRebuildAt < 10000) return;
-  ppcdnSessionRebuildAt = now;
-  console.log('[ppcdn] visible with the control channel down; rebuilding the session');
-  if (typeof freezeLastFrame === 'function' && freezeLastFrame()
-      && typeof scheduleFrameReveal === 'function') {
-    scheduleFrameReveal(2000);
-  }
-  const restart = pageMode === 'manual' ? startPpcdnManualPath : startSelectedQuality;
-  Promise.resolve()
-    .then(function () { return restart(); })
-    .catch(function (err) {
-      console.warn('[ppcdn] session rebuild after visibility change failed:',
-        err && err.message ? err.message : err);
-    });
-}
-
 document.addEventListener('visibilitychange', function () {
-  if (document.hidden) {
-    resetTencentFpsStats();
-    ppcdnHiddenAt = Date.now();
-    return;
-  }
-  if (!ppcdnHiddenAt) return;
-  const hiddenFor = Date.now() - ppcdnHiddenAt;
-  ppcdnHiddenAt = 0;
-  // Ignore quick tab flips: the page was not suspended long enough for the
-  // control channel to expire, and a rebuild would interrupt playback.
-  if (hiddenFor < 3000) return;
-  rebuildPpcdnSessionAfterVisibility();
+  if (document.hidden) resetTencentFpsStats();
 });
 
 async function startPpcdnManualPath() {
@@ -2518,6 +2400,7 @@ async function onPlayStats(data, player) {
     tencentStats.peer = pc;
     tencentStats.videoId = video?.id;
     tencentStats.iceProtocol = null;
+    tencentStats.data.iceConnection = null;
     tencentStats.sampleFps(null);
     tencentStats.previousVideoReport = null;
     tencentStats.previousAudioReport = null;
@@ -2528,6 +2411,10 @@ async function onPlayStats(data, player) {
     tencentStats.iceProtocol = iceProtocol;
     console.log(`[Tencent-ICE] transport=${iceProtocol} stream=${ABRState.currentStream || '-'}`);
   }
+  const normalizedIceProtocol = String(iceProtocol || '').toLowerCase();
+  tencentStats.data.iceConnection =
+    normalizedIceProtocol === 'tcp' || normalizedIceProtocol === 'udp'
+      ? normalizedIceProtocol.toUpperCase() : tencentStats.data.iceConnection || null;
   const previousVideo = tencentStats.previousVideoReport;
   const previousAudio = tencentStats.previousAudioReport;
   tencentStats.previousVideoReport = videoPlaying ? video : null;
@@ -2563,6 +2450,7 @@ function renderPlayStats(stats) {
     ['Connection', {
       Type: data.connectionType,
       'edge-node-name': data.edgeNodeName,
+      'ICE-connection': data.iceConnection,
     }],
     ['Video', {
       Codec: data.videoCodec,
@@ -2682,6 +2570,7 @@ $('#enterFullScreen').on('click', function() {
     else {
       const vid = getActiveVideoElement();
       if (vid && typeof vid.requestFullscreen === 'function') vid.requestFullscreen();
+      else vid?.webkitEnterFullscreen?.();
     }
   } catch(e){}
 });

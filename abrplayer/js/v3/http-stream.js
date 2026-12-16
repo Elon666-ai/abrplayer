@@ -1,6 +1,7 @@
 window.HttpStreamPlayer = (() => {
     const scriptUrl = document.currentScript?.src;
     const libraryPromises = new Map();
+    const BLOCKED_RETRY_DELAYS_MS = [300, 1000, 2500, 5000];
     let active = null;
 
     function loadLibrary(name, path) {
@@ -49,6 +50,9 @@ window.HttpStreamPlayer = (() => {
         const isHls = protocol === 'hls';
         let started = false;
         let waitingSince = null;
+        let blocked = false;
+        let blockedRetryTimer = null;
+        let blockedRetryAttempt = 0;
         const options = { signal: session.events.signal };
         let mediaInfo = isHls ? {} : null;
         const publishStats = () => {
@@ -89,6 +93,7 @@ window.HttpStreamPlayer = (() => {
             if (started && !video.paused && !document.hidden) waitingSince ??= performance.now();
         }, options);
         video.addEventListener('playing', () => {
+            clearBlockedRecovery();
             const stalledAt = waitingSince;
             waitingSince = null;
             if (stalledAt !== null) onLag?.(Math.floor(performance.now() - stalledAt), stalledAt);
@@ -112,12 +117,51 @@ window.HttpStreamPlayer = (() => {
         const fail = message => {
             if (isCurrent()) onError(message);
         };
-        const resume = () => {
+        const clearBlockedRecovery = () => {
+            blocked = false;
+            blockedRetryAttempt = 0;
+            if (blockedRetryTimer !== null) {
+                clearTimeout(blockedRetryTimer);
+                blockedRetryTimer = null;
+            }
+        };
+        const scheduleBlockedRecovery = () => {
+            if (!isCurrent() || !blocked || !video.paused || blockedRetryTimer !== null) return;
+            const delay = BLOCKED_RETRY_DELAYS_MS[blockedRetryAttempt++];
+            if (delay === undefined) return;
+            blockedRetryTimer = setTimeout(() => {
+                blockedRetryTimer = null;
+                if (!isCurrent() || !blocked || !video.paused) return;
+                resume(true);
+            }, delay);
+        };
+        const retryBlockedOnGesture = () => {
+            if (!isCurrent() || !blocked || !video.paused) return;
+            if (blockedRetryTimer !== null) {
+                clearTimeout(blockedRetryTimer);
+                blockedRetryTimer = null;
+            }
+            blockedRetryAttempt = 0;
+            resume(true);
+        };
+        const resume = (silent = false) => {
             if (!isCurrent()) return;
             return video.play().catch(error => {
                 if (!isCurrent() || error.name === 'AbortError') return;
-                if (error.name === 'NotAllowedError') onBlocked(resume);
-                else fail(error.message);
+                if (error.name === 'NotAllowedError') {
+                    if (!blocked) {
+                        blocked = true;
+                        blockedRetryAttempt = 0;
+                        ['touchend', 'click', 'keydown'].forEach(name => {
+                            document.addEventListener(name, retryBlockedOnGesture, { capture: true, signal: session.events.signal });
+                        });
+                        document.addEventListener('visibilitychange', () => {
+                            if (!document.hidden) retryBlockedOnGesture();
+                        }, options);
+                    }
+                    scheduleBlockedRecovery();
+                    if (!silent) onBlocked?.(() => resume(true));
+                } else fail(error.message);
             });
         };
         if (isHls) {

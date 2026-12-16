@@ -1,6 +1,6 @@
 const CONFIG = {
   DEBUG: new URLSearchParams(window.location?.search).getAll('debug').includes('verbose'),
-  SCRIPT_VERSION: 'v1.5.30',
+  SCRIPT_VERSION: 'v1.5.34',
   MONITOR_INTERVAL_MS: 2000,
   ABR_LOG_INTERVAL_MS: 60000,
   MEDIA_SAMPLE_MAX_MS: 3000,
@@ -57,6 +57,7 @@ const CONFIG = {
   RESUME_MIN_HIDDEN_MS: 3000,
   RESUME_CHECK_DELAY_MS: 1500,
   RESUME_MEDIA_GRACE_MS: 4000,
+  RESUME_MIN_PLAYBACK_FPS: 10,
   // Must cover RESUME_CHECK_DELAY_MS + RESUME_MEDIA_GRACE_MS: the freeze detector
   // must not turn a just-resumed player into a 360p drop before it is checked.
   RESUME_STALL_GRACE_MS: 8000,
@@ -64,6 +65,10 @@ const CONFIG = {
   // A pause is only the viewer's when it follows a real input gesture; a
   // programmatic/autoplay/suspension pause must still be resumed on return.
   USER_PAUSE_INPUT_WINDOW_MS: 5000,
+  IOS_VIDEO_PAUSE_GESTURE_MS: 700,
+  IOS_VIDEO_RESUME_GESTURE_THROTTLE_MS: 300,
+  IOS_VIDEO_RESUME_DELAYS_MS: [300, 1000, 2500, 5000],
+  AUTOPLAY_RESUME_DELAYS_MS: [300, 1000, 2500, 5000],
   DEFAULT_FALLBACK_STREAM: 'demo1-fwh_audio'
 };
 
@@ -255,26 +260,21 @@ function getPreferredStreamForQuality(qualityKey, options = {}) {
     return stream ? stream.name : null;
 }
 
-// Auto mode restarts on the rung the viewer was last watching so a shaky link
-// does not push everybody back to 720p on every reload. The two extremes are
-// excluded: 1440p is too heavy for a cold start and audio-only is only ever a
-// reaction to a bad link. Only the ABR's own switches write this, so it never
-// mirrors a manual pin.
+// Remember successful Auto playback. Cold starts stay between 720p and 1080p.
 const ABR_RESTART_QUALITY_COOKIE = 'phil_abr_restart_quality';
-const ABR_RESTART_QUALITY_KEYS = ['economic', 'standard', 'high'];
 
 function rememberAbrPlaybackQuality(streamName) {
     const key = getQualityKey(getStreamProfile(streamName));
-    // A forced fall back to audio-only keeps the previous value, otherwise one
-    // bad session would pin every later start to the default.
-    if (ABR_RESTART_QUALITY_KEYS.indexOf(key) < 0) return;
+    if (!QUALITY_ORDER.includes(key)) return;
     setCookie(ABR_RESTART_QUALITY_COOKIE, key, 30);
 }
 
 function savedAbrStartQuality() {
     const raw = (getCookie(ABR_RESTART_QUALITY_COOKIE) || '').trim().toLowerCase();
     const key = getQualityKey(raw);
-    return ABR_RESTART_QUALITY_KEYS.indexOf(key) >= 0 ? key : null;
+    if (key === 'economic' || key === 'bottom') return 'standard';
+    if (key === 'original') return 'high';
+    return QUALITY_ORDER.includes(key) ? key : null;
 }
 
 function getPreviousQualityStreamName(profileOrIndex) {
@@ -552,46 +552,92 @@ function isExpectedPlayRejection(err) {
         || message.includes('interrupted by a call to pause');
 }
 
-function hideAutoplayBlockedPrompt() {
-    const prompt = document.getElementById('autoplay-blocked');
-    if (!prompt) return;
-    prompt.hidden = true;
-    const button = prompt.querySelector('button');
-    if (button) button.onclick = null;
+function cancelAutoplayBlockedRecovery(player) {
+    const recovery = player?.__abrAutoplayResume;
+    if (!recovery) return;
+    if (recovery.timer !== null && recovery.timer !== undefined) clearTimeout(recovery.timer);
+    player.__abrAutoplayResume = null;
 }
 
-function showAutoplayBlockedPrompt(player) {
+function clearAutoplayBlockedState(player) {
+    if (!player) return;
+    player.__abrAutoplayBlocked = false;
+    cancelAutoplayBlockedRecovery(player);
+}
+
+function scheduleAutoplayBlockedRetry(player) {
+    if (!player || player !== tcplayer || !player.__abrAutoplayBlocked) return;
+    const recovery = player.__abrAutoplayResume ??= { attempt: 0, timer: null };
+    if (recovery.timer !== null) return;
+    const delay = CONFIG.AUTOPLAY_RESUME_DELAYS_MS[recovery.attempt++];
+    if (delay === undefined) {
+        console.warn('[Player] Autoplay still blocked; playback will resume on the next gesture.');
+        return;
+    }
+    recovery.timer = setTimeout(function () {
+        recovery.timer = null;
+        if (player !== tcplayer || !player.__abrAutoplayBlocked) return;
+        retryAutoplayBlockedPlayback(player);
+    }, delay);
+}
+
+function retryAutoplayBlockedPlayback(player, fromGesture = false) {
+    if (!player || player !== tcplayer || !player.__abrAutoplayBlocked) return false;
+    if (ABRState.isSwitching || ABRState.userPaused) return false;
+    const recovery = player.__abrAutoplayResume ??= { attempt: 0, timer: null };
+    if (fromGesture) {
+        const now = Date.now();
+        if (now - (recovery.lastGestureAt || 0) < CONFIG.IOS_VIDEO_RESUME_GESTURE_THROTTLE_MS) return false;
+        recovery.lastGestureAt = now;
+        if (recovery.timer !== null) {
+            clearTimeout(recovery.timer);
+            recovery.timer = null;
+        }
+        recovery.attempt = 0;
+    }
+    let pending;
+    try {
+        pending = player.play && player.play();
+    } catch (error) {
+        pending = Promise.reject(error);
+    }
+    const schedule = () => {
+        if (player !== tcplayer || player.__abrAutoplayResume !== recovery) return;
+        scheduleAutoplayBlockedRetry(player);
+    };
+    if (!pending || typeof pending.then !== 'function') {
+        schedule();
+        return true;
+    }
+    Promise.resolve(pending).then(function () {
+        if (player !== tcplayer || player.__abrAutoplayResume !== recovery) return;
+        if (typeof player.paused !== 'function' || !player.paused()) {
+            clearAutoplayBlockedState(player);
+            return;
+        }
+        schedule();
+    }, function () {
+        if (player !== tcplayer || player.__abrAutoplayResume !== recovery) return;
+        schedule();
+    });
+    return true;
+}
+
+// Autoplay blocks are always recovered silently: retry muted first, then
+// retry on timers and on the next user gesture without showing a prompt.
+function handleAutoplayBlocked(player, options = {}) {
     if (tcplayer !== player || player.__abrAutoplayBlocked) return;
     if (ABRState.currentStreamHasPlayed) return;
     player.__abrAutoplayBlocked = true;
     clearSwitchWatchdog();
     ABRState.isSwitching = false;
-    console.warn('[Player] Safari/browser requires a tap to start playback.');
-    const prompt = document.getElementById('autoplay-blocked');
-    if (prompt) {
-        const button = prompt.querySelector('button');
-        if (button) {
-            button.onclick = function () {
-                // Keep play() in the tap handler. An awaited URL request would
-                // lose Safari's user gesture before the media element starts.
-                if (tcplayer !== player) return;
-                try {
-                    const result = player.play && player.play();
-                    if (typeof armPlayResultTimer === 'function') armPlayResultTimer();
-                    if (result && typeof result.catch === 'function') {
-                        result.catch(err => {
-                            if (tcplayer === player) {
-                                console.warn(`[Player] tap to play rejected: ${err && err.message || err}`);
-                            }
-                        });
-                    }
-                } catch (err) {
-                    console.warn(`[Player] tap to play failed: ${err && err.message || err}`);
-                }
-            };
-        }
-        prompt.hidden = false;
+    console.warn('[Player] Autoplay blocked; resuming automatically.');
+    if (!playerMuted) {
+        console.warn('[Player] Autoplay blocked; retrying muted.');
+        setPlayerMuted(true);
     }
+    if (options.retry === false) scheduleAutoplayBlockedRetry(player);
+    else retryAutoplayBlockedPlayback(player);
     if (typeof notifyAutoplayBlocked === 'function') {
         notifyAutoplayBlocked({ stream: ABRState.currentStream || '' });
     }
@@ -617,7 +663,7 @@ function handlePlayRejection(player, err, context) {
         return;
     }
     if (blocked) {
-        showAutoplayBlockedPrompt(player);
+        handleAutoplayBlocked(player, { retry: false });
         return;
     }
     console.warn(`[PlayerAudio] ${context} rejected: ${message}`);
@@ -738,6 +784,7 @@ function playerHasProgress(player) {
 // `bitrate` keeps repeating while nothing is being received.
 function recordVideoProgress(player, video) {
     if (!player || !video) return;
+    if (Number.isFinite(video.framesDecoded)) player.__abrDecodedVideoFrames = video.framesDecoded;
     // `webrtcstats.video` always carries the cumulative frame counters; some
     // builds also carry bytesReceived.
     const frames = Number.isFinite(Number(video.framesReceived))
@@ -853,6 +900,66 @@ function forcePlayerPlayback(player) {
     } catch (e) {}
 }
 
+function isIosPlaybackDevice() {
+    if (typeof navigator === 'undefined') return false;
+    return /iPhone|iPad|iPod/i.test(navigator.userAgent || '') ||
+        (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+}
+
+function cancelIosVideoResume(player) {
+    const recovery = player?.__abrIosVideoResume;
+    if (!recovery) return;
+    clearTimeout(recovery.timer);
+    player.__abrIosVideoResume = null;
+}
+
+function resumeIosVideo(player, fromGesture = false) {
+    if (!player || player !== tcplayer || !isIosPlaybackDevice() || !isPageVisible() ||
+        !ABRState.currentStreamHasPlayed || ABRState.isSwitching || ABRState.userPaused ||
+        player.__abrAutoplayBlocked || isAudioOnlyStream(ABRState.currentStream, currentWebrtcUrl)) return;
+    const video = getActiveVideoElement();
+    if (!video?.srcObject || !video.paused) return;
+
+    const recovery = player.__abrIosVideoResume ??= { attempt: 0, timer: null };
+    if (!fromGesture && (recovery.pending || recovery.timer !== null)) return;
+    if (fromGesture) {
+        const now = Date.now();
+        if (now - recovery.lastGestureAt < CONFIG.IOS_VIDEO_RESUME_GESTURE_THROTTLE_MS) return;
+        recovery.lastGestureAt = now;
+        clearTimeout(recovery.timer);
+        recovery.timer = null;
+        recovery.attempt = 0;
+    }
+    if (recovery.attempt > CONFIG.IOS_VIDEO_RESUME_DELAYS_MS.length) return;
+    const token = {};
+    recovery.pending = token;
+    const attempt = recovery.attempt++;
+    let play;
+    try {
+        play = video.play();
+    } catch (error) {
+        play = Promise.reject(error);
+    }
+    const retry = () => {
+        if (player !== tcplayer || player.__abrIosVideoResume !== recovery || recovery.pending !== token) return;
+        recovery.pending = null;
+        if (getActiveVideoElement() !== video || !video.paused) {
+            cancelIosVideoResume(player);
+            return;
+        }
+        const delay = CONFIG.IOS_VIDEO_RESUME_DELAYS_MS[attempt];
+        if (delay === undefined) {
+            console.warn('[Power] iOS video remains paused; waiting for a tap to resume.');
+            return;
+        }
+        recovery.timer = setTimeout(() => {
+            recovery.timer = null;
+            resumeIosVideo(player);
+        }, delay);
+    };
+    Promise.resolve(play).then(retry, retry);
+}
+
 /* ------------------------
    Low battery and page suspension
    ------------------------
@@ -917,9 +1024,24 @@ function initPowerMonitor() {
                 if (document.visibilityState === 'hidden') recordPageHidden('visibilitychange');
                 else handlePageResume('visibilitychange');
             });
+            for (const evt of ['touchend', 'click', 'keydown']) {
+                document.addEventListener(evt, function (event) {
+                    if (!tcplayer) return;
+                    if (tcplayer.__abrAutoplayBlocked) {
+                        retryAutoplayBlockedPlayback(tcplayer, true);
+                        return;
+                    }
+                    if (!tcplayer.__abrIosVideoResume || event.target?.closest?.('button, input, select, textarea, a, [role="button"]')) return;
+                    resumeIosVideo(tcplayer, true);
+                }, true);
+            }
         }
         if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
             window.addEventListener('pagehide', function () { recordPageHidden('pagehide'); });
+            window.addEventListener('focus', function () {
+                resumeIosVideo(tcplayer);
+                retryAutoplayBlockedPlayback(tcplayer);
+            });
             window.addEventListener('pageshow', function (event) {
                 if (event && event.persisted) handlePageResume('pageshow(persisted)');
                 else if (isPageVisible()) handlePageResume('pageshow');
@@ -929,9 +1051,10 @@ function initPowerMonitor() {
         // gets: only a recent pointer/key/touch input counts as intent.
         ['pointerdown', 'keydown', 'touchstart'].forEach(function (evt) {
             if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
-                document.addEventListener(evt, function () {
+                document.addEventListener(evt, function (event) {
+                    if (isIosPlaybackDevice() && !event.target?.closest?.('video, .vjs-play-control')) return;
                     ABRState.lastUserInputAt = Date.now();
-                }, { passive: true });
+                }, { passive: true, capture: true });
             }
         });
     } catch (e) {}
@@ -956,6 +1079,10 @@ function initPowerMonitor() {
 
 function recordPageHidden(reason) {
     ABRState.pageHiddenAt = Date.now();
+    cancelIosVideoResume(tcplayer);
+    if (resumeCheckTimer) clearTimeout(resumeCheckTimer);
+    if (resumeVerifyTimer) clearTimeout(resumeVerifyTimer);
+    resumeCheckTimer = resumeVerifyTimer = null;
     resetTencentStall(tcplayer);
     if (tcplayer) tcplayer.__abrLastVideoAt = 0;
     console.log(`[Power] Page hidden (${reason}); stream=${ABRState.currentStream || '-'}, switching=${ABRState.isSwitching ? 'yes' : 'no'}.`);
@@ -963,6 +1090,8 @@ function recordPageHidden(reason) {
 
 function handlePageResume(reason, hiddenForOverride) {
     if (!isPageVisible()) return;
+    resumeIosVideo(tcplayer);
+    retryAutoplayBlockedPlayback(tcplayer);
     const hiddenAt = Number(ABRState.pageHiddenAt) || 0;
     const hiddenFor = Number(hiddenForOverride) || (hiddenAt ? Date.now() - hiddenAt : 0);
     if (hiddenFor < CONFIG.RESUME_MIN_HIDDEN_MS) {
@@ -997,6 +1126,20 @@ function handlePageResume(reason, hiddenForOverride) {
     }, CONFIG.RESUME_CHECK_DELAY_MS);
 }
 
+function getResumeVideoProgress(player) {
+    const video = getActiveVideoElement();
+    const canvasFrames = window.WebRtcPresentation?.getPresentedFrames?.(video);
+    if (Number.isFinite(canvasFrames)) return { element: video, frames: canvasFrames, source: 'canvas' };
+    const quality = video?.getVideoPlaybackQuality?.();
+    if (Number.isFinite(quality?.totalVideoFrames) && Number.isFinite(quality?.droppedVideoFrames)) {
+        return { element: video, frames: Math.max(0, quality.totalVideoFrames - quality.droppedVideoFrames), source: 'displayed' };
+    }
+    if (Number.isFinite(player.__abrDecodedVideoFrames)) {
+        return { frames: player.__abrDecodedVideoFrames, source: 'decoded' };
+    }
+    return { frames: Number(player.__abrLastVideoFrames) || 0, bytes: Number(player.__abrLastVideoBytes) || 0, source: 'received' };
+}
+
 function checkPlaybackAfterResume(seq, hiddenFor) {
     if (seq !== ABRState.resumeSeq) return;
     if (!isPageVisible()) return;
@@ -1004,38 +1147,37 @@ function checkPlaybackAfterResume(seq, hiddenFor) {
     if (!player) return;
     if (player.__abrAutoplayBlocked) return;
     if (ABRState.isSwitching) return;
+    if (ABRState.userPaused) {
+        console.log('[Power] Page resumed while the viewer had paused playback; leaving it paused.');
+        return;
+    }
     if (typeof player.paused === 'function' && player.paused()) {
-        if (ABRState.userPaused) {
-            console.log('[Power] Page resumed while the viewer had paused playback; leaving it paused.');
-            return;
-        }
         console.warn('[Power] Player is paused after the page resumed; resuming playback.');
-        forcePlayerPlayback(player);
+        if (isIosPlaybackDevice() && !isAudioOnlyStream(ABRState.currentStream, currentWebrtcUrl)) resumeIosVideo(player);
+        else forcePlayerPlayback(player);
     }
     if (isAudioOnlyStream(ABRState.currentStream, currentWebrtcUrl)) {
         // No video counters to judge; a dead audio track surfaces as a player
         // error and goes through scheduleAudioOnlyReconnect().
         return;
     }
-    const snapshot = {
-        frames: Number(player.__abrLastVideoFrames) || 0,
-        bytes: Number(player.__abrLastVideoBytes) || 0
-    };
-    if (snapshot.frames <= 0 && snapshot.bytes <= 0) {
-        console.log('[Power] No video counters to compare after resume; leaving the player as it is.');
-        return;
-    }
+    const snapshot = getResumeVideoProgress(player);
     const generation = playerGeneration;
     resumeVerifyTimer = setTimeout(function () {
         resumeVerifyTimer = null;
         if (generation !== playerGeneration || tcplayer !== player || seq !== ABRState.resumeSeq) return;
-        if (!isPageVisible() || ABRState.isSwitching) return;
-        const frames = Number(player.__abrLastVideoFrames) || 0;
-        const bytes = Number(player.__abrLastVideoBytes) || 0;
-        if (frames > snapshot.frames || bytes > snapshot.bytes) {
-            console.log(`[Power] Video is flowing again after resume (frames ${frames}, bytes ${bytes}).`);
+        if (!isPageVisible() || ABRState.isSwitching || ABRState.userPaused || player.__abrAutoplayBlocked) return;
+        if (player.__abrIosVideoResume && getActiveVideoElement()?.paused) return;
+        const current = getResumeVideoProgress(player);
+        const sameCounter = current.source === snapshot.source && current.element === snapshot.element;
+        const frames = sameCounter && current.frames >= snapshot.frames ? current.frames - snapshot.frames : current.frames;
+        const resumed = current.source === 'received' ? frames > 0 || current.bytes > (snapshot.bytes || 0) :
+            frames >= CONFIG.RESUME_MIN_PLAYBACK_FPS * CONFIG.RESUME_MEDIA_GRACE_MS / 1000;
+        if (resumed) {
+            console.log(`[Power] Video is flowing again after resume (${current.source} delta=${frames}).`);
             return;
         }
+        console.warn(`[Power] Video recovery stalled (${current.source} delta=${frames} in ${CONFIG.RESUME_MEDIA_GRACE_MS} ms).`);
         rebuildAfterResume(hiddenFor);
     }, CONFIG.RESUME_MEDIA_GRACE_MS);
 }
@@ -1114,8 +1256,8 @@ function armSwitchWatchdog(player, switchType, delayMs) {
                 // instead of burning another window and timing out.
                 if (switchType === 'initial_start'
                     && typeof player.paused === 'function' && player.paused()) {
-                    console.warn(`[ABR] Switch to ${target} has media but the element is paused; reporting an autoplay block.`);
-                    showAutoplayBlockedPrompt(player);
+                    console.warn(`[ABR] Switch to ${target} has media but the element is paused; retrying playback without a prompt.`);
+                    handleAutoplayBlocked(player);
                     if (player.__abrAutoplayBlocked) return;
                 }
                 // Media decoded but playback never started: resume instead of
@@ -1621,7 +1763,8 @@ function stopPlayDurationReporting() {
 }
 
 function destroyPlayer() {
-  hideAutoplayBlockedPrompt();
+  cancelIosVideoResume(tcplayer);
+  clearAutoplayBlockedState(tcplayer);
   window.WebRtcPresentation?.detach();
   window.HttpStreamPlayer?.destroy();
   if (monitorTimer) { clearInterval(monitorTimer); monitorTimer = null; }
@@ -1775,7 +1918,7 @@ function attachPlayer(options) {
   // the viewer re-picks a quality (which supplies the user gesture).
   player.on('blocked', function () {
     if (tcplayer !== player) return;
-    showAutoplayBlockedPrompt(player);
+    handleAutoplayBlocked(player);
   });
   const attachAt = Date.now();
   // Media-stall bookkeeping for this player instance (see
@@ -1869,6 +2012,7 @@ function attachPlayer(options) {
           ABRState.userPaused = false;
           startPlayTime = Date.now();
         } else if (evt === 'ended') {
+          cancelIosVideoResume(player);
           stopPlayDurationReporting();
         } else if (evt === 'pause') {
           player.__abrUpgradeTrialMonitorAt = 0;
@@ -1878,17 +2022,21 @@ function attachPlayer(options) {
           // Only a pause right after a real input is the viewer's own: Safari
           // pauses media while suspending the page and may deliver that pause
           // before the visibility event, so "page looks visible" is not enough.
-          if (isPageVisible() && !ABRState.isSwitching
-              && Date.now() - (Number(ABRState.lastUserInputAt) || 0) < CONFIG.USER_PAUSE_INPUT_WINDOW_MS) {
+          const pauseWindow = isIosPlaybackDevice() ? CONFIG.IOS_VIDEO_PAUSE_GESTURE_MS : CONFIG.USER_PAUSE_INPUT_WINDOW_MS;
+          if (isPageVisible() && !ABRState.isSwitching && ABRState.lastUserInputAt
+              && Date.now() - ABRState.lastUserInputAt < pauseWindow) {
               ABRState.userPaused = true;
+              cancelIosVideoResume(player);
               console.log('[Power] Playback paused by the viewer.');
+          } else {
+              resumeIosVideo(player);
           }
         } else if (evt === 'waiting') {
           beginTencentBuffering(player);
         } else if (evt === 'playing') {
+          cancelIosVideoResume(player);
           if (finishTencentBuffering(player) || tcplayer !== player) return;
-          player.__abrAutoplayBlocked = false;
-          hideAutoplayBlockedPrompt();
+          clearAutoplayBlockedState(player);
           ABRState.userPaused = false;
           clearSwitchWatchdog();
           resetSwitchStallState(null);
@@ -1946,7 +2094,12 @@ function attachPlayer(options) {
           }
           startPlayTimeLast = new Date();
           
-          if (tcplayer === player) startPlayDurationReporting(options.source);
+          if (tcplayer === player) {
+              startPlayDurationReporting(options.source);
+              if (autoSelectActive && !ABRState.currentStreamHasPlayed && !shouldRollbackUpgrade()) {
+                  rememberAbrPlaybackQuality(ABRState.currentStream);
+              }
+          }
 
           ABRState.isSwitching = false;
           // The rung painted: a later error is a real degradation, not a failed
@@ -2142,10 +2295,7 @@ async function safeSwitchToStream(streamKey, switchType = 'manual') {
   }
   resetSwitchStallState(streamKey);
   if (switchType === 'manual') resetUpgradeFailureState();
-  if (!keepTrial) {
-      ABRState.lastUpgradeFromStream = null;
-      rememberAbrPlaybackQuality(streamKey);
-  }
+  if (!keepTrial) ABRState.lastUpgradeFromStream = null;
   currentWebrtcUrl = url;
   const webrtcInput = document.getElementById('webrtc');
   if (webrtcInput) webrtcInput.value = url;

@@ -102,7 +102,7 @@ frame.contentWindow.postMessage({ action: 'setQuality', quality: 'economic' }, '
 | `abrplayer:ready` | 播放器初始化完成，父页面可以开始发送控制消息。 |
 | `abrplayer:state` | 每次应用 site/view/quality/cdn 变化后回传当前状态（`site`、`view`、`quality`、`cdn`、`muted`、`mode`），并带本次命令的 `requestId`。 |
 | `onSuccess` | 真正开始播放时回传一次，带 `requestId`、`trigger`、`stream`、`streamSource`、`quality`、`resolution`、`codec`、`loadTimeMs`。浏览器阻止自动播放时也会回传一次，带 `phase: 'autoplay-blocked'`、`autoplayBlocked: true`、`playbackStarted: false`，表示可以进入游戏，但视频尚未播放。`source` 始终是 `abrplayer`，实际起播的源流名在 `streamSource`。弱网超时后重连成功仍会补发带 `recovered: true` 的成功事件。 |
-| `onAutoplayBlocked` | 浏览器要求用户点击播放时回传，带 `requestId`、`trigger`、`stream`、`reason: 'autoplay-blocked'`；随后同一请求回传上述 `onSuccess`。用户点击画面后重试播放，不重复回传 `onSuccess`。 |
+| `onAutoplayBlocked` | 浏览器阻止自动播放时回传，带 `requestId`、`trigger`、`stream`、`reason: 'autoplay-blocked'`；随后同一请求回传上述 `onSuccess`。播放器不会弹出提示，会自动静音重试或在下一次手势时恢复播放，不重复回传 `onSuccess`。 |
 | `onError` | 播放失败时回传一次，带 `requestId`、`trigger`、`phase`、`reason`、`message`；控制消息本身执行失败时为 `phase: 'command'`。 |
 | `onMute` | 静音状态变化时回传，带 `muted`；以 `muted=1` 起播时，控制通道就绪后会补发一次初始静音状态。 |
 
@@ -276,88 +276,12 @@ TCP 重点看帧是否积压以及缓冲延迟和 RTT。UDP 也用 RTP 丢包率
 
 腾讯 WebRTC 的 Original(1440p)、High(1080p) 和 Standard(720p) 档使用 TCP ICE，Economic(360p) 和纯音频档使用 UDP ICE。自动和手动切档、重连都会按当前档位筛选 ICE 候选。手动路径未指定档位且无法识别时按 Standard 处理。
 
-PPCDN 沿用同一套档位规则：手动锁定 720p 及以上（以及显式 `iceTransport=tcp`）时直连 TCP，360p 及音频使用 UDP；自动档在起播时保留 SDK 自己的 UDP/TCP RTT 竞速。ABR 自动升到并稳定在 720p 及以上后，会把当前 WHEP 会话一次性切换到 TCP。低帧率卡顿计数、缓冲重叠去重和 `[Lag]`/`[PP-Decode]` 日志与腾讯线路一致，由 SDK 内部统计并通过 `onPlaybackLag` 上报。
+PPCDN 的档位由内置 v1.0.77 SDK 控制。平台 WHEP 自动起播优先采用上次健康档，并限制在 720p–1080p，默认 720p。手动选择和起播后的自动升降档可以使用其它可用档位。
 
-日常日志仅保留起播摘要、切换结果和异常等关键事件。排查时可在播放器 URL 上加 `debug=verbose`，查看 PPCDN 起播分步计时、逐秒 `[PP-ABR]` 采样以及 Tencent 的编解码诊断。
-
-`cdn=ppcdn` 时换层完全由 `abrplayer/js/ppcdn/pplayer-sdk.js` 内部的客户端 ABR
-完成，页面不再
-叠加第二套 ABR 算法（原来的 `js/ppcdn/ppcdn-abr.js` 已删除）：
-
-- 判定信号全部来自 WebRTC 接收统计，不再下载测速资源：媒体 RTT（相对本会话基线
-  的 1.3 倍内算稳定、超过 2 倍且高出 120 ms 算拥塞）、丢包率（≥1% 算坏、≥5% 算
-  严重、≤0.3% 才算健康）、解码 FPS（低于源 FPS 的 75%）、到达 FPS（TCP 排队时
-  帧到达变慢）以及接收端容量估计 `availableIncomingBitrate`；
-- 短时解码帧率下降会打断升档健康计数。Stat 面板的 5 秒平均解码帧率连续 5 秒低于源帧率的 80% 时降一档。
-  源帧率优先取标称值，缺失时使用接收帧率均值。最低视频档只有在平均解码帧率连续 10 秒低于源帧率的 50% 时，才因低帧率退到纯音频。
-- 严重拥塞或解码停帧连续 3 个坏样本仍走快速恢复，可跨两档或从最低视频档退到纯音频。切换后
-  有 5 s 稳定期，目标层尚未渲染时按 `switch_rendering` 处理，不计坏样本。
-- 停在 audio-only 后，要 15 s 连续健康的音频、稳定 RTT 且容量够最低视频档才试着
-  回视频；失败回滚到 audio 并进入升档退避（90 s 起，最长 8 min）；
-- 低电量（Battery Status API 可用时，电量 ≤20% 且未充电）把最高档限制在 720p：
-  `setMaxHeight(720)` 对自动升档、手动选档和起播同时生效；当前高于 720p 时立即
-  降到最高允许档（reason `battery_cap`），充电或电量恢复后解除上限。iOS Safari
-  没有该 API，这条策略在 iPhone 上不生效；
-- 已起播的视频缓冲或画面冻结超过 5 秒时，SDK 直接进入纯音频，优先保留当前 WebRTC
-  连接的音轨。原连接断开或发生切换时，从最低可用视频档取音轨；
-- 页面隐藏时保持媒体元素播放，音频可继续播放。ABR 暂停决策，隐藏时间不计入卡顿或升档观察窗口；
-- 媒体 RTT > 800 ms 时禁止升档，并把禁升状态锁 5 s；升档先做 10–15 s trial，
-  不健康就回到原来的档位并退避；
-- 决策通过 `SELECT_LAYER`（reason 如 `congestion` / `fps_low` / `decode_stall` /
-  `audio_only` / `upgrade_rollback`）执行，与手动换层走同一条路径；
-- 忽略边缘端下发的 `ABR_RECOMMEND`（服务端 ABR 循环已停用），档位只由播放端决定；
-- 起播采用服务端 `TRACKS_INFO` 的 active 轨道；没有 active 时按画面实际分辨率
-  匹配，两者都没有才退回最高档；
-- 换层确认后把视频接收端的 `jitterBufferTarget`/`playoutDelayHint` 临时压到 0
-  （新档位出画后恢复，最多 30 秒，`forceLayerRender`），避免新档位的关键帧排在旧档位的
-  迟到帧后面；`Resolution Changed` 日志会附带“距换层多少 ms”，目标层真正出帧时
-  `notifyLayerRendered()` 会重置 settle 与观察窗；
-- WHEP/控制通道重连时（`beginSession`）丢弃上一会话的当前档位和待切换状态，
-  下一次 `TRACKS_INFO` 用服务端 active 轨道或画面实际分辨率重新同步；
-  audio-only 会话重建时会先记住新会话真实在播的视频档位（`lastVideoTrackId`），
-  避免恢复视频后 ABR 又回到旧会话的档位。
-
-ICE 传输：
-
-- 已有缓存时优先复用传输方式。未缓存的平台边缘并行探测 UDP 和 TCP，最长 2.5 秒。
-  UDP 可先起播，首帧前若 TCP 的 ICE RTT 至少低 100 ms 且低 30%，或 UDP 无法连接，
-  则可改用 TCP，关闭未采用的 WHEP 会话；
-- 会话中媒体 RTT 连续 2 个 1 Hz 样本 > 2 s 时，用边缘的 TCP 监听重新协商同一个
-  WHEP 会话；
-- 自动模式下，多档视频在前台连续播放最低视频档满 120 秒，且实际选中的 ICE 候选对使用 UDP 时，
-  若边缘提供 TCP 候选，则尝试用 TCP 重新协商。每个 WHEP reader 最多触发一次这条策略；
-- 传输方式按边缘节点的 origin 缓存 30 分钟，可跨流和编码复用。连接失败或缓存线路
-  RTT 偏高时重新探测。
-
-页面只保留与 ABR 算法无关的交互：
-
-- 手动选择质量后 SDK 关闭自动换层，保持所选档位；
-- 重新选择 `Auto (ABR)` 后 SDK 恢复自动换层；
-- 手动档位按标签记录（如 `1080p`），会话重建后在新会话上重新应用；
-- `#quality-select` 里的发布端音频轨显示为 `Audio only`（对应 tencent 的 `bottom`）：
-  选择后 SDK 通过 Edge 控制通道暂停视频、只保留音频；再选回 `Auto (ABR)`
-  时恢复视频（最低视频档位），自动换层重新打开。
-
-### 后台回到前台后的会话恢复
-
-ppcdn 的控制通道（`/ws/control?session_id=...`）和 WHEP 会话绑定在同一个 `session_id` 上，mmx 端每 30 秒发一次 ping、5 秒收不到 pong 就关闭连接。页面/App 切到后台久了，控制通道可能已经被断开，而 SDK 只会拿同一个 `session_id` 重连；它要等 PeerConnection 自己 `failed` 才重建会话，中间还会先降到 audio-only，恢复时间可能几十秒。
-
-`visibilitychange` 回到前台时，如果同时满足：
-
-- 当前线路是 `ppcdn`、播放器处于播放状态；
-- 控制通道已知断开（SDK 把状态挂在隐藏的 `#wsStatus` 上，`ws-disconnected`）；
-
-就直接重建会话（停旧播放器 + 重新 `play`），拿到新的 `session_id` 和新 WHEP，通常 1 秒内出首帧。
-
-为了不干扰正常观看：
-
-- 隐藏不足 3 秒不处理（普通切标签页）；
-- 两次重建之间 10 秒节流；
-- 控制通道正常时不动；
-- 手动选中的视频档位按标签（如 `1080p`）在新会话上重新应用（作为手动选择，SDK 自动换层保持关闭）；
-- audio-only 不恢复，回到前台先播视频（观众可再次手动选 `Audio only`）。
-
-注意：一直停留在前台时，如果控制通道单独断掉（网络抖动、边缘/LB 掉会话），本机制不会触发——那种情况仍然是 SDK 等到 PeerConnection 失败后重建。
+- 平台 WHEP 的 720p 及以上用 TCP，低档和纯音频用 UDP。跨过 720p 传输边界时会重新协商，取得新会话的轨道信息后继续完成切档。连接失败按当前档位的协议重试。自定义 WHEP 保留原有传输回退策略。
+- Auto 模式约每秒检查实时解码帧率、冻结、抖动缓冲输出与 RTT。TCP 关注缓冲延迟增长，UDP 也参考 RTP 丢包。连续异常约 3 秒降一档，超过 5 秒的重度卡顿可降到最低视频档。连续健康 25 秒试升，观察约 15 秒；失败回原档并退避。
+- 控制 WebSocket 短暂断开时保留媒体连接，由 SDK 按退避重连，收到新的轨道快照后恢复。隐藏期间暂停 ABR 判定，音轨可继续播放。
+- 低帧率卡顿计数与缓冲重叠去重由 SDK 处理，并通过 onPlaybackLag 上报。排查时可加 debug=verbose，查看 PPCDN 起播分步计时、[PP-ABR] 样本和 [PP-Decode] 日志。
 
 ## 低电量与页面挂起（tencent）
 
@@ -371,9 +295,11 @@ ppcdn 的控制通道（`/ws/control?session_id=...`）和 WHEP 会话绑定在�
   不会被降档），也不会被封顶。
 - **所有浏览器**：`visibilitychange` / `pagehide` / `pageshow` 以及监控循环间隔
   （>6 s）识别页面挂起。隐藏不足 3 s 不处理；回到前台后若元素仍暂停且不是观众
-  主动暂停，先补 `play()`；再等 4 s 视频计数仍不前进，就在**同一档位**重建
+  主动暂停，先补 `play()`；再观察 4 s，如果实际出画低于 10 FPS，就在**同一档位**重建
   （`resume`，交给切流看门狗），并在 8 s 内暂停冻结检测，避免刚恢复就被判卡顿
   降到 360p。手动选档只补 `play()`，不会自动重建。
+
+iOS 上已起播的视频若被系统暂停，播放器会尝试在原媒体元素上恢复播放。系统要求手势时，下一次轻触可再次触发恢复。
 
 iOS Safari 没有 Battery Status API，读不到系统「低电量模式」；iPhone 上低电量
 模式主要通过更快锁屏导致页面挂起，因此由上面的挂起恢复路径兜底。日志以

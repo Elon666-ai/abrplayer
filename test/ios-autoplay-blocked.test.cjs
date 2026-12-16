@@ -107,3 +107,137 @@ test('the initial-start watchdog reports a paused element with flowing media as 
   assert.equal(player.__abrAutoplayBlocked, true);
   assert.equal(harness.blocked.length, 1);
 });
+
+test('an unexpected iOS pause retries the same media and resumes after a gesture', async t => {
+  const harness = load(t);
+  const player = harness.attach();
+  harness.run(`
+    navigator.userAgent = 'iPhone';
+    ABRState.currentStreamHasPlayed = true;
+    const video = { srcObject: {}, paused: true, calls: 0, allowed: false, muted: false,
+      async play() {
+        this.calls++;
+        if (!this.allowed) throw new Error('gesture required');
+        this.paused = false;
+      }
+    };
+    getActiveVideoElement = () => video;
+  `);
+  await player.events.get('pause')();
+  assert.equal(harness.run('video.calls'), 1);
+  for (const delay of [300, 1000, 2500, 5000]) {
+    t.mock.timers.tick(delay);
+    await Promise.resolve();
+  }
+  assert.equal(harness.run('video.calls'), 5);
+  harness.run('video.allowed = true; resumeIosVideo(tcplayer, true)');
+  await Promise.resolve();
+  assert.equal(harness.run('video.paused'), false);
+  assert.equal(harness.run('video.muted'), false);
+  assert.equal(player.__abrIosVideoResume, null);
+  assert.equal(harness.blocked.length, 0);
+});
+
+test('a viewer pause on iOS stays paused after a lifecycle event', async t => {
+  const harness = load(t);
+  const player = harness.attach();
+  t.mock.timers.tick(2000);
+  harness.run(`
+    navigator.userAgent = 'iPhone';
+    ABRState.currentStreamHasPlayed = true;
+    ABRState.lastUserInputAt = Date.now();
+    const video = { srcObject: {}, paused: true, calls: 0, async play() { this.calls++; } };
+    getActiveVideoElement = () => video;
+  `);
+  await player.events.get('pause')();
+  harness.run("handlePageResume('visibilitychange', 10000)");
+  t.mock.timers.tick(1500);
+  assert.equal(harness.run('video.calls'), 0);
+  assert.equal(harness.run('ABRState.userPaused'), true);
+});
+
+test('an iOS gesture can recover a playback request still pending from an automatic retry', async t => {
+  const harness = load(t);
+  const player = harness.attach();
+  harness.run(`
+    navigator.userAgent = 'iPhone';
+    ABRState.currentStreamHasPlayed = true;
+    let rejectFirst;
+    const video = { srcObject: {}, paused: true, calls: 0, play() {
+      if (++this.calls === 1) return new Promise((_, reject) => { rejectFirst = reject; });
+      this.paused = false;
+      return Promise.resolve();
+    } };
+    getActiveVideoElement = () => video;
+  `);
+  await player.events.get('pause')();
+  harness.run("resumeIosVideo(tcplayer, true); rejectFirst(new Error('old request'))");
+  await Promise.resolve();
+  t.mock.timers.tick(1000);
+  assert.equal(harness.run('video.calls'), 2);
+  assert.equal(harness.run('video.paused'), false);
+});
+
+test('an autoplay block retries muted and clears silently on playback', async t => {
+  const harness = load(t);
+  const player = harness.attach();
+  harness.run(`
+    playerMuted = false;
+    let resolvePlay;
+    const attempts = [];
+    __players[0].play = () => {
+      attempts.push(playerMuted);
+      return new Promise(resolve => { resolvePlay = resolve; });
+    };
+  `);
+
+  player.events.get('blocked')();
+
+  assert.equal(player.__abrAutoplayBlocked, true);
+  assert.equal(harness.blocked.length, 1);
+  assert.equal(harness.run('playerMuted'), true);
+  assert.equal(harness.run('attempts.length'), 1);
+  assert.equal(harness.run('attempts[0]'), true);
+
+  harness.run('resolvePlay();');
+  await Promise.resolve();
+  assert.equal(player.__abrAutoplayBlocked, false);
+  assert.equal(player.__abrAutoplayResume, null);
+});
+
+test('a blocked player retries on timers and on the next gesture without a prompt', async t => {
+  const harness = load(t);
+  const player = harness.attach();
+  harness.run(`
+    playerMuted = true;
+    let allow = false;
+    let calls = 0;
+    __players[0].play = () => {
+      calls++;
+      if (!allow) return Promise.reject(Object.assign(new Error('gesture required'), { name: 'NotAllowedError' }));
+      __players[0].paused = () => false;
+      return Promise.resolve();
+    };
+  `);
+
+  player.events.get('blocked')();
+  assert.equal(harness.run('calls'), 1);
+  await Promise.resolve();
+  assert.equal(player.__abrAutoplayBlocked, true);
+
+  t.mock.timers.tick(300);
+  await Promise.resolve();
+  assert.equal(harness.run('calls'), 2);
+
+  harness.run('allow = true; retryAutoplayBlockedPlayback(tcplayer, true)');
+  await Promise.resolve();
+  assert.equal(player.__abrAutoplayBlocked, false);
+  assert.equal(harness.run('calls'), 3);
+});
+
+test('the page markup has no Tap to play prompt', () => {
+  const html = readFileSync(join(__dirname, '../abrplayer/index.html'), 'utf8');
+  assert.equal(html.includes('Tap to play'), false);
+  assert.equal(html.includes('autoplay-blocked'), false);
+  assert.equal(html.includes('autoplay-resume-button'), false);
+});
