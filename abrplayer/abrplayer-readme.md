@@ -102,7 +102,7 @@ frame.contentWindow.postMessage({ action: 'setQuality', quality: 'economic' }, '
 | `abrplayer:ready` | 播放器初始化完成，父页面可以开始发送控制消息。 |
 | `abrplayer:state` | 每次应用 site/view/quality/cdn 变化后回传当前状态（`site`、`view`、`quality`、`cdn`、`muted`、`mode`），并带本次命令的 `requestId`。 |
 | `onSuccess` | 真正开始播放时回传一次，带 `requestId`、`trigger`、`stream`、`streamSource`、`quality`、`resolution`、`codec`、`loadTimeMs`。浏览器阻止自动播放时也会回传一次，带 `phase: 'autoplay-blocked'`、`autoplayBlocked: true`、`playbackStarted: false`，表示可以进入游戏，但视频尚未播放。`source` 始终是 `abrplayer`，实际起播的源流名在 `streamSource`。弱网超时后重连成功仍会补发带 `recovered: true` 的成功事件。 |
-| `onAutoplayBlocked` | 浏览器阻止自动播放时回传，带 `requestId`、`trigger`、`stream`、`reason: 'autoplay-blocked'`；随后同一请求回传上述 `onSuccess`。播放器不会弹出提示，会自动静音重试或在下一次手势时恢复播放，不重复回传 `onSuccess`。 |
+| `onAutoplayBlocked` | 浏览器阻止自动播放时回传，带 `requestId`、`trigger`、`stream`、`reason: 'autoplay-blocked'`；随后同一请求回传上述 `onSuccess`。播放器优先启用 canvas 渲染继续播放静音视频，不再做无效的定时重试；仅当 canvas 不可用时才显示 “Tap to play” 提示层，等待用户手势恢复，且不重复回传 `onSuccess`。 |
 | `onError` | 播放失败时回传一次，带 `requestId`、`trigger`、`phase`、`reason`、`message`；控制消息本身执行失败时为 `phase: 'command'`。 |
 | `onMute` | 静音状态变化时回传，带 `muted`；以 `muted=1` 起播时，控制通道就绪后会补发一次初始静音状态。 |
 

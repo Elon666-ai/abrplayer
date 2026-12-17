@@ -15,8 +15,17 @@ function load(t) {
   t.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'] });
   const players = [];
   const blocked = [];
+  const promptButton = { onclick: null };
+  const prompt = {
+    hidden: true,
+    querySelector(selector) { return selector === 'button' ? promptButton : null; }
+  };
   const context = vm.createContext({
-    document: { cookie: '', visibilityState: 'visible', getElementById: () => null },
+    document: {
+      cookie: '',
+      visibilityState: 'visible',
+      getElementById: id => id === 'autoplay-blocked' ? prompt : null
+    },
     window: { location: { search: '?env=test' } },
     navigator: { userAgent: 'ios-autoplay-test' },
     console: { log() {}, warn() {}, error() {} },
@@ -62,6 +71,8 @@ function load(t) {
   return {
     run,
     blocked,
+    prompt,
+    promptButton,
     attach(source = standard) {
       run(`
         currentWebrtcUrl = ${JSON.stringify(source)};
@@ -235,9 +246,147 @@ test('a blocked player retries on timers and on the next gesture without a promp
   assert.equal(harness.run('calls'), 3);
 });
 
-test('the page markup has no Tap to play prompt', () => {
+test('a blocked player renders on canvas and stops timer retries', async t => {
+  const harness = load(t);
+  const player = harness.attach();
+  harness.run(`
+    playerMuted = true;
+    const video = { srcObject: {}, paused: true };
+    getActiveVideoElement = () => video;
+    let playCalls = 0;
+    window.WebRtcPresentation = {
+      attachOptions: null,
+      forceCalls: 0,
+      releases: 0,
+      onUnavailable: null,
+      attach(video, options) { this.attachOptions = options; },
+      forceCanvas(video, options) {
+        this.forceCalls++;
+        if (options && options.onCanvasUnavailable) this.onUnavailable = options.onCanvasUnavailable;
+        return true;
+      },
+      releaseCanvas() { this.releases++; return false; }
+    };
+    __players[0].play = () => {
+      playCalls++;
+      return Promise.reject(Object.assign(new Error('gesture required'), { name: 'NotAllowedError' }));
+    };
+  `);
+
+  player.events.get('blocked')();
+  await Promise.resolve();
+  await Promise.resolve();
+
+  assert.equal(harness.run('playCalls'), 1);
+  assert.equal(harness.run('window.WebRtcPresentation.forceCalls'), 1);
+  assert.equal(harness.run('typeof window.WebRtcPresentation.attachOptions.onCanvasUnavailable'), 'function');
+  assert.equal(harness.prompt.hidden, true);
+  assert.equal(player.__abrAutoplayBlocked, true);
+  assert.equal(player.__abrAutoplayCanvasFallback, true);
+
+  for (const delay of [300, 1000, 2500, 5000]) {
+    t.mock.timers.tick(delay);
+    await Promise.resolve();
+  }
+  assert.equal(harness.run('playCalls'), 1);
+
+  harness.run(`
+    __players[0].paused = () => false;
+    __players[0].play = () => { playCalls++; return Promise.resolve(); };
+    retryAutoplayBlockedPlayback(tcplayer, true);
+  `);
+  await Promise.resolve();
+  assert.equal(harness.run('playCalls'), 2);
+  assert.equal(player.__abrAutoplayBlocked, false);
+  assert.equal(player.__abrAutoplayCanvasFallback, false);
+  assert.equal(harness.run('window.WebRtcPresentation.releases'), 1);
+  assert.equal(harness.prompt.hidden, true);
+});
+
+test('a blocked player falls back to the Tap to play prompt when canvas is unavailable', async t => {
+  const harness = load(t);
+  const player = harness.attach();
+  harness.run(`
+    playerMuted = true;
+    const video = { srcObject: {}, paused: true };
+    getActiveVideoElement = () => video;
+    let playCalls = 0;
+    window.WebRtcPresentation = {
+      forceCalls: 0,
+      releases: 0,
+      attach() {},
+      forceCanvas() { this.forceCalls++; return false; },
+      releaseCanvas() { this.releases++; return false; }
+    };
+    __players[0].play = () => {
+      playCalls++;
+      if (playerMuted && !__players[0].allowed) {
+        return Promise.reject(Object.assign(new Error('gesture required'), { name: 'NotAllowedError' }));
+      }
+      return Promise.resolve();
+    };
+  `);
+
+  player.events.get('blocked')();
+  await Promise.resolve();
+  await Promise.resolve();
+
+  assert.equal(harness.run('playCalls'), 1);
+  assert.equal(harness.run('window.WebRtcPresentation.forceCalls'), 1);
+  assert.equal(harness.prompt.hidden, false);
+  assert.equal(player.__abrAutoplayBlocked, true);
+  assert.equal(player.__abrAutoplayCanvasFallback, false);
+
+  harness.run(`
+    __players[0].allowed = true;
+    __players[0].paused = () => false;
+    __players[0].play = () => { playCalls++; return Promise.resolve(); };
+  `);
+  harness.promptButton.onclick({ preventDefault() {}, stopPropagation() {} });
+  await Promise.resolve();
+
+  assert.equal(harness.run('playCalls'), 2);
+  assert.equal(player.__abrAutoplayBlocked, false);
+  assert.equal(harness.prompt.hidden, true);
+});
+
+test('canvas failure after activation falls back to the Tap to play prompt', async t => {
+  const harness = load(t);
+  const player = harness.attach();
+  harness.run(`
+    playerMuted = true;
+    const video = { srcObject: {}, paused: true };
+    getActiveVideoElement = () => video;
+    window.WebRtcPresentation = {
+      attach() {},
+      forceCanvas(video, options) {
+        this.onUnavailable = options && options.onCanvasUnavailable;
+        return true;
+      },
+      releaseCanvas() { return false; }
+    };
+    __players[0].play = () => Promise.reject(
+      Object.assign(new Error('gesture required'), { name: 'NotAllowedError' })
+    );
+  `);
+
+  player.events.get('blocked')();
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(harness.prompt.hidden, true);
+  assert.equal(player.__abrAutoplayCanvasFallback, true);
+
+  harness.run("window.WebRtcPresentation.onUnavailable(new Error('decoded frames unavailable'));");
+  assert.equal(player.__abrAutoplayCanvasFallback, false);
+  assert.equal(harness.prompt.hidden, false);
+  assert.equal(player.__abrAutoplayBlocked, true);
+});
+
+test('the page includes a hidden Tap to play fallback prompt', () => {
   const html = readFileSync(join(__dirname, '../abrplayer/index.html'), 'utf8');
-  assert.equal(html.includes('Tap to play'), false);
-  assert.equal(html.includes('autoplay-blocked'), false);
-  assert.equal(html.includes('autoplay-resume-button'), false);
+  assert.match(html, /id="autoplay-blocked"[^>]*hidden/);
+  assert.match(html, /class="autoplay-resume-button"[^>]*>Tap to play</);
+  const css = readFileSync(join(__dirname, '../abrplayer/css/main.css'), 'utf8');
+  assert.match(css, /\.autoplay-blocked\[hidden\]/);
+  assert.match(css, /\.autoplay-resume-button/);
 });

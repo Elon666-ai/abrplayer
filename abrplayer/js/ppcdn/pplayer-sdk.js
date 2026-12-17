@@ -1455,7 +1455,9 @@ function attachPlaybackMedia(stream) {
     } else if (video.srcObject !== stream) {
         video.srcObject = stream;
     }
-    window.WebRtcPresentation?.attach(video);
+    window.WebRtcPresentation?.attach(video, {
+        onCanvasUnavailable: onCanvasFallbackUnavailable,
+    });
 }
 
 function playbackPeer() {
@@ -2292,7 +2294,6 @@ function showToast(text) {
 const AUTO_RESUME_RETRY_DELAYS_MS = [300, 1000, 2500, 5000];
 const AUTO_RESUME_INTENT_GUARD_MS = 1200;
 const AUTO_RESUME_VIDEO_GESTURE_MS = 700;
-const AUTO_RESUME_GESTURE_THROTTLE_MS = 300;
 const LIFECYCLE_RECOVERY_GRACE_MS = 2500;
 let autoResumeTimer = null;
 let autoResumeAttempts = 0;
@@ -2300,15 +2301,60 @@ let autoResumePending = false;
 let autoResumeSuppressedUntil = 0;
 let autoResumeUserPaused = false;
 let autoResumeLastVideoGestureAt = 0;
-let autoResumeLastGestureAttemptAt = 0;
+let autoResumeBlocked = false;
+let autoResumeCanvasFallback = false;
+let blockedOverlay = null;
 let lifecycleProbeTimer = null;
 let lifecycleProbeToken = 0;
 let lastDecodedVideoAt = 0;
+
+function onCanvasFallbackUnavailable(error) {
+    if (!autoResumeCanvasFallback) return;
+    autoResumeCanvasFallback = false;
+    console.warn('[Video] Canvas fallback failed; waiting for a tap:', error);
+    setPlaybackBlocked(true);
+}
+
+function setPlaybackBlocked(blocked) {
+    if (!blocked) {
+        autoResumeCanvasFallback = false;
+        if (typeof window !== 'undefined') window.WebRtcPresentation?.releaseCanvas?.(video);
+    }
+    if (autoResumeBlocked === blocked) return;
+    autoResumeBlocked = blocked;
+    if (!video) return;
+    if (blocked) {
+        if (!blockedOverlay && typeof document.createElement === 'function' &&
+            video.parentElement && document.createElement) {
+            const overlay = document.createElement('button');
+            overlay.type = 'button';
+            overlay.className = 'pplayer-tap-to-play';
+            overlay.textContent = 'Tap to play';
+            overlay.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;' +
+                'display:flex;align-items:center;justify-content:center;padding:0;border:0;' +
+                'background:rgba(0,0,0,.45);color:#fff;font:600 18px/1.2 sans-serif;' +
+                'z-index:1;cursor:pointer;';
+            overlay.addEventListener('click', (event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                autoResumePending = true;
+                autoResumeAttempts = 0;
+                attemptAutoResume(true);
+            });
+            video.parentElement.appendChild(overlay);
+            blockedOverlay = overlay;
+        }
+        if (blockedOverlay) blockedOverlay.hidden = false;
+    } else if (blockedOverlay) {
+        blockedOverlay.hidden = true;
+    }
+}
 
 function markIntentionalVideoPause() {
     autoResumeSuppressedUntil = Date.now() + AUTO_RESUME_INTENT_GUARD_MS;
     cancelAutoResume();
     cancelLifecycleProbe();
+    setPlaybackBlocked(false);
 }
 
 function pauseVideoIntentionally() {
@@ -2378,6 +2424,23 @@ function attemptAutoResume(fromGesture = false) {
         if (!shouldAutoResumePlayback()) return;
         autoResumePending = true;
         const reason = err && err.name ? err.name : String(err);
+        if (reason === 'NotAllowedError') {
+            if (!autoResumeCanvasFallback &&
+                typeof window !== 'undefined' &&
+                window.WebRtcPresentation?.forceCanvas?.(video)) {
+                autoResumeCanvasFallback = true;
+                console.log('[Video] Autoplay blocked by browser policy; rendering video on canvas until a tap');
+            }
+            if (autoResumeCanvasFallback) {
+                autoResumePending = true;
+                autoResumeAttempts = 0;
+                return;
+            }
+            if (!autoResumeBlocked) {
+                console.log('[Video] Autoplay blocked by browser policy; waiting for a tap');
+            }
+            setPlaybackBlocked(true);
+        }
         const delay = AUTO_RESUME_RETRY_DELAYS_MS[attempt - 1];
         if (delay !== undefined) {
             console.warn(`[Video] Automatic resume attempt ${attempt} blocked (${reason}); retrying in ${delay}ms`);
@@ -2393,7 +2456,8 @@ function handleUnexpectedVideoPause() {
     if (!video || !video.srcObject || document.hidden || streamParked) return;
     if (videoPaused || heavyLagAudio || autoResumeUserPaused || isAudioOnlyPlayback()) return;
     if (Date.now() < autoResumeSuppressedUntil) return;
-    if (autoResumeLastVideoGestureAt &&
+    const hasNativeControls = typeof video.controls === 'boolean' ? video.controls : true;
+    if (hasNativeControls && autoResumeLastVideoGestureAt &&
         Date.now() - autoResumeLastVideoGestureAt < AUTO_RESUME_VIDEO_GESTURE_MS) {
         autoResumeUserPaused = true;
         cancelAutoResume();
@@ -2463,11 +2527,10 @@ function ensurePlaybackNotPaused() {
 
 function onAutoResumeGesture(event) {
     if (!autoResumePending || !video || !video.paused || document.hidden) return;
-    if (Date.now() - autoResumeLastGestureAttemptAt < AUTO_RESUME_GESTURE_THROTTLE_MS) return;
+    if (event && event.type === 'keydown' && event.repeat) return;
     if (event && event.target && typeof event.target.closest === 'function' &&
         event.target.closest('button, input, select, textarea, a, option, [role="button"]')) return;
     if (!shouldAutoResumePlayback()) return;
-    autoResumeLastGestureAttemptAt = Date.now();
     autoResumeAttempts = 0;
     attemptAutoResume(true);
 }
@@ -2481,6 +2544,7 @@ if (video) {
         autoResumeUserPaused = false;
         autoResumeSuppressedUntil = 0;
         cancelAutoResume();
+        setPlaybackBlocked(false);
     };
     video.addEventListener('play', onPlaybackStarted);
     video.addEventListener('playing', onPlaybackStarted);
@@ -4454,6 +4518,7 @@ function updateLayerSelectUI(tracks, activeId) {
 
 function stopStream() {
     cancelLifecycleProbe();
+    setPlaybackBlocked(false);
     lastDecodedVideoAt = 0;
     stopStartupMediaStats(startupTrace);
     if (firstFrameCallbackId !== null) video.cancelVideoFrameCallback?.(firstFrameCallbackId);
@@ -6064,6 +6129,7 @@ class MMXControlClient {
 // new play request; a short publisher reconnect is still ridden out because a
 // successful WHEP POST resets the counter.
 const STREAM_GONE_MAX_404 = 5;
+const WHEP_CONNECT_TIMEOUT_MS = 8000;
 const ICE_SERVER_CACHE_TTL_MS = 5 * 60 * 1000;
 const iceServerCache = new Map();
 class MediaMTXWebRTCReader {
@@ -6073,6 +6139,7 @@ class MediaMTXWebRTCReader {
     this.state = 'getting_codecs';
     this.restartTimeout = null;
     this.upgradeConnectTimer = null;
+    this.connectTimer = null;
     this.pc = null;
     this.offerData = null;
     this.sessionUrl = null;
@@ -6118,6 +6185,8 @@ class MediaMTXWebRTCReader {
     const staleSessionUrl = this.sessionUrl;
     this.state = 'closed';
     if (this.upgradeConnectTimer !== null) clearTimeout(this.upgradeConnectTimer);
+    if (this.connectTimer !== null) clearTimeout(this.connectTimer);
+    this.connectTimer = null;
     if (this.pc !== null) {
       this.pc.close();
       this.pc = null;
@@ -6197,6 +6266,8 @@ class MediaMTXWebRTCReader {
     const message = (err && typeof err === 'object' && err.message) ? err.message : String(err);
     if (this.state === 'running') {
       clearTimeout(this.upgradeConnectTimer);
+      if (this.connectTimer !== null) clearTimeout(this.connectTimer);
+      this.connectTimer = null;
       // Refresh discovery after a failed session, even when cached STUN
       // configuration was still within its normal lifetime.
       iceServerCache.delete(this.iceServerCacheKey);
@@ -6222,7 +6293,18 @@ class MediaMTXWebRTCReader {
       if (rolledBack) {
         console.warn('[ICE] upgrade transport failed; reconnecting on the previous layer');
       } else if (this.layerIcePreference) {
-        this.forceTcp = this.layerIcePreference === 'tcp';
+        const preferredTcp = this.layerIcePreference === 'tcp';
+        const fallbackAdvertised = preferredTcp ? this.lastAnswerHasUdp : this.lastAnswerHasTcp;
+        if (this.forceTcp === preferredTcp && fallbackAdvertised && this.canSwitchTransport()) {
+          this.transportSwitchCount++;
+          this.forceTcp = !preferredTcp;
+          if (this.forceTcp) this.tcpFallbackAttempted = true;
+          console.warn(`[ICE] layer-preferred ${this.layerIcePreference.toUpperCase()} failed; retrying over ${this.forceTcp ? 'TCP' : 'UDP'}`);
+        } else if (this.forceTcp === preferredTcp) {
+          this.forceTcp = preferredTcp;
+        }
+        // When already on the fallback transport, keep it instead of
+        // flapping between two paths that both failed to connect.
       } else if (this.forceTcp) {
         if (this.canSwitchTransport()) {
           this.transportSwitchCount++;
@@ -6326,6 +6408,13 @@ class MediaMTXWebRTCReader {
               this.upgradeConnectTimer = window.setTimeout(() => {
                   this.#handleError('upgrade ICE handshake timed out');
               }, 8000);
+          } else if (this.pc?.connectionState !== 'connected') {
+              if (this.connectTimer !== null) clearTimeout(this.connectTimer);
+              this.connectTimer = window.setTimeout(() => {
+                  this.connectTimer = null;
+                  if (this.state !== 'running' || this.pc?.connectionState === 'connected') return;
+                  this.#handleError('peer connection timed out');
+              }, WHEP_CONNECT_TIMEOUT_MS);
           }
           if (this.conf.onConnected) this.conf.onConnected();
       })
@@ -6611,6 +6700,8 @@ class MediaMTXWebRTCReader {
 
   restartWithTransport(transport, height = 0) {
     const tcp = transport === 'tcp';
+    if (this.connectTimer !== null) clearTimeout(this.connectTimer);
+    this.connectTimer = null;
     if (this.state !== 'running' || (!height && this.layerIcePreference)) return false;
     if (height) this.layerIcePreference = transport;
     if (this.forceTcp === tcp) return false;
@@ -6698,6 +6789,8 @@ class MediaMTXWebRTCReader {
     this.#observeDtlsTransports();
     if (this.pc.connectionState === 'connected') {
       clearTimeout(this.upgradeConnectTimer);
+      if (this.connectTimer !== null) clearTimeout(this.connectTimer);
+      this.connectTimer = null;
       // This transport just worked; make the next connection start with it.
       // forceTcp matches the SDP actually applied by #setAnswer (the answer
       // with no TCP sets it back to false).

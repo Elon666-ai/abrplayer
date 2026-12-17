@@ -1,6 +1,6 @@
 const CONFIG = {
   DEBUG: new URLSearchParams(window.location?.search).getAll('debug').includes('verbose'),
-  SCRIPT_VERSION: 'v1.5.36',
+  SCRIPT_VERSION: 'v1.5.37',
   MONITOR_INTERVAL_MS: 2000,
   ABR_LOG_INTERVAL_MS: 60000,
   MEDIA_SAMPLE_MAX_MS: 3000,
@@ -473,7 +473,7 @@ function setVideoPlaybackVisible(visible) {
     const presentation = window.WebRtcPresentation;
     if (!presentation || !tcplayer || tcplayer.__abrTencentVideoOnlyTest) return;
     const video = el.tagName === 'VIDEO' ? el : el.querySelector('video');
-    if (visible) presentation.attach(video);
+    if (visible) presentation.attach(video, { onCanvasUnavailable: onCanvasFallbackUnavailable });
     else if (video) presentation.detach(video);
 }
 
@@ -537,6 +537,94 @@ function isExpectedPlayRejection(err) {
         || message.includes('interrupted by a call to pause');
 }
 
+function getTencentAutoplayVideoElement() {
+    if (typeof getActiveVideoElement === 'function') {
+        try {
+            const active = getActiveVideoElement();
+            if (active) return active;
+        } catch (error) {}
+    }
+    if (typeof document === 'undefined' || typeof document.getElementById !== 'function') return null;
+    const el = document.getElementById('tx-player');
+    if (!el) return null;
+    if (el.tagName === 'VIDEO') return el;
+    return typeof el.querySelector === 'function' ? el.querySelector('video') : null;
+}
+
+function hideAutoplayBlockedPrompt() {
+    if (typeof document === 'undefined' || typeof document.getElementById !== 'function') return;
+    const prompt = document.getElementById('autoplay-blocked');
+    if (!prompt) return;
+    prompt.hidden = true;
+    const button = typeof prompt.querySelector === 'function' ? prompt.querySelector('button') : null;
+    if (button) button.onclick = null;
+}
+
+function showAutoplayBlockedPrompt(player) {
+    if (tcplayer !== player) return;
+    if (typeof document === 'undefined' || typeof document.getElementById !== 'function') return;
+    const prompt = document.getElementById('autoplay-blocked');
+    if (!prompt) return;
+    const button = typeof prompt.querySelector === 'function' ? prompt.querySelector('button') : null;
+    if (button) {
+        button.onclick = function (event) {
+            if (event && typeof event.preventDefault === 'function') event.preventDefault();
+            if (event && typeof event.stopPropagation === 'function') event.stopPropagation();
+            if (tcplayer !== player) return;
+            retryAutoplayBlockedPlayback(player, true);
+        };
+    }
+    prompt.hidden = false;
+}
+
+function onCanvasFallbackUnavailable(error) {
+    const player = tcplayer;
+    if (!player || !player.__abrAutoplayCanvasFallback) return;
+    player.__abrAutoplayCanvasFallback = false;
+    console.warn('[Player] Canvas fallback failed; waiting for a tap:', error);
+    if (player.__abrAutoplayBlocked) showAutoplayBlockedPrompt(player);
+}
+
+function activateAutoplayCanvasFallback(player) {
+    if (!player || player !== tcplayer) return false;
+    if (player.__abrAutoplayCanvasFallback) return true;
+    const video = getTencentAutoplayVideoElement();
+    const presentation = window.WebRtcPresentation;
+    if (!video || !presentation || typeof presentation.forceCanvas !== 'function') return false;
+    const attachOptions = { onCanvasUnavailable: onCanvasFallbackUnavailable };
+    if (typeof presentation.attach === 'function') {
+        presentation.attach(video, attachOptions);
+    }
+    let forced = false;
+    try {
+        forced = !!presentation.forceCanvas(video, attachOptions);
+    } catch (error) {
+        forced = false;
+    }
+    if (!forced) {
+        try { if (typeof presentation.releaseCanvas === 'function') presentation.releaseCanvas(video); } catch (error) {}
+        return false;
+    }
+    player.__abrAutoplayCanvasFallback = true;
+    const recovery = player.__abrAutoplayResume;
+    if (recovery) {
+        if (recovery.timer !== null && recovery.timer !== undefined) clearTimeout(recovery.timer);
+        recovery.timer = null;
+        recovery.attempt = 0;
+    }
+    hideAutoplayBlockedPrompt();
+    console.log('[Player] Autoplay blocked; rendering video on canvas until a tap.');
+    return true;
+}
+
+function handleAutoplayBlockedFailure(player, error) {
+    if (!player || player !== tcplayer || !player.__abrAutoplayBlocked) return;
+    if (activateAutoplayCanvasFallback(player)) return;
+    console.warn('[Player] Canvas fallback unavailable; waiting for a tap:', error || '');
+    showAutoplayBlockedPrompt(player);
+    scheduleAutoplayBlockedRetry(player);
+}
+
 function cancelAutoplayBlockedRecovery(player) {
     const recovery = player?.__abrAutoplayResume;
     if (!recovery) return;
@@ -547,11 +635,20 @@ function cancelAutoplayBlockedRecovery(player) {
 function clearAutoplayBlockedState(player) {
     if (!player) return;
     player.__abrAutoplayBlocked = false;
+    player.__abrAutoplayCanvasFallback = false;
+    const video = getTencentAutoplayVideoElement();
+    if (video && typeof window !== 'undefined') {
+        try {
+            if (window.WebRtcPresentation?.releaseCanvas) window.WebRtcPresentation.releaseCanvas(video);
+        } catch (error) {}
+    }
+    hideAutoplayBlockedPrompt();
     cancelAutoplayBlockedRecovery(player);
 }
 
 function scheduleAutoplayBlockedRetry(player) {
     if (!player || player !== tcplayer || !player.__abrAutoplayBlocked) return;
+    if (player.__abrAutoplayCanvasFallback) return;
     const recovery = player.__abrAutoplayResume ??= { attempt: 0, timer: null };
     if (recovery.timer !== null) return;
     const delay = CONFIG.AUTOPLAY_RESUME_DELAYS_MS[recovery.attempt++];
@@ -572,7 +669,8 @@ function retryAutoplayBlockedPlayback(player, fromGesture = false) {
     const recovery = player.__abrAutoplayResume ??= { attempt: 0, timer: null };
     if (fromGesture) {
         const now = Date.now();
-        if (now - (recovery.lastGestureAt || 0) < CONFIG.IOS_VIDEO_RESUME_GESTURE_THROTTLE_MS) return false;
+        if (recovery.lastGestureAt !== undefined &&
+            now - recovery.lastGestureAt < CONFIG.IOS_VIDEO_RESUME_GESTURE_THROTTLE_MS) return false;
         recovery.lastGestureAt = now;
         if (recovery.timer !== null) {
             clearTimeout(recovery.timer);
@@ -586,12 +684,12 @@ function retryAutoplayBlockedPlayback(player, fromGesture = false) {
     } catch (error) {
         pending = Promise.reject(error);
     }
-    const schedule = () => {
+    const retry = (error) => {
         if (player !== tcplayer || player.__abrAutoplayResume !== recovery) return;
-        scheduleAutoplayBlockedRetry(player);
+        handleAutoplayBlockedFailure(player, error);
     };
     if (!pending || typeof pending.then !== 'function') {
-        schedule();
+        retry();
         return true;
     }
     Promise.resolve(pending).then(function () {
@@ -600,20 +698,19 @@ function retryAutoplayBlockedPlayback(player, fromGesture = false) {
             clearAutoplayBlockedState(player);
             return;
         }
-        schedule();
-    }, function () {
-        if (player !== tcplayer || player.__abrAutoplayResume !== recovery) return;
-        schedule();
-    });
+        retry();
+    }, retry);
     return true;
 }
 
-// Autoplay blocks are always recovered silently: retry muted first, then
-// retry on timers and on the next user gesture without showing a prompt.
+// Autoplay blocks prefer canvas rendering (MediaStreamTrackProcessor) so the
+// muted video keeps playing without timer-generated retries. Only when canvas
+// rendering is unavailable does the player fall back to the Tap to play prompt.
 function handleAutoplayBlocked(player, options = {}) {
     if (tcplayer !== player || player.__abrAutoplayBlocked) return;
     if (ABRState.currentStreamHasPlayed) return;
     player.__abrAutoplayBlocked = true;
+    player.__abrAutoplayCanvasFallback = false;
     clearSwitchWatchdog();
     ABRState.isSwitching = false;
     console.warn('[Player] Autoplay blocked; resuming automatically.');
@@ -621,7 +718,7 @@ function handleAutoplayBlocked(player, options = {}) {
         console.warn('[Player] Autoplay blocked; retrying muted.');
         setPlayerMuted(true);
     }
-    if (options.retry === false) scheduleAutoplayBlockedRetry(player);
+    if (options.retry === false) handleAutoplayBlockedFailure(player);
     else retryAutoplayBlockedPlayback(player);
     if (typeof notifyAutoplayBlocked === 'function') {
         notifyAutoplayBlocked({ stream: ABRState.currentStream || '' });
