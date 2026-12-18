@@ -276,7 +276,7 @@ TCP 重点看帧是否积压以及缓冲延迟和 RTT。UDP 也用 RTP 丢包率
 
 腾讯 WebRTC 的 Original(1440p)、High(1080p) 和 Standard(720p) 档使用 TCP ICE，Economic(360p) 和纯音频档使用 UDP ICE。自动和手动切档、重连都会按当前档位筛选 ICE 候选。手动路径未指定档位且无法识别时按 Standard 处理。
 
-PPCDN 的档位由内置 v1.0.82 SDK 控制。平台 WHEP Auto 默认每次请求 1080p。显式指定 initialHeight 时，SDK 将起播高度限制在 720p–1080p。手动选择和起播后的自动升降档可以使用其它可用档位。
+PPCDN 的档位由内置 v1.0.83 SDK 控制。平台 WHEP Auto 默认每次请求 1080p。显式指定 initialHeight 时，SDK 将起播高度限制在 720p–1080p。手动选择和起播后的自动升降档可以使用其它可用档位。
 
 腾讯和 PPCDN Auto 的首次起播观察窗口为 60 秒。后续换档的样本稳定窗口为 4 秒。1080p→1440p 还要求连续健康 120 秒，并且该窗口平均 FPS 至少为 28。
 

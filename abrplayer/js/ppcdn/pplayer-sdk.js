@@ -2163,7 +2163,7 @@ video.addEventListener('resize', () => {
         abrEngine.notifyLayerRendered();
     }
     const msg = `[Video] Resolution Changed: ${w}x${h}${elapsed}`;
-    playbackDebugLog(msg);
+    console.log(`%c${msg}`, 'color:#000;background:#fff;font-weight:700;padding:1px 3px;');
     // showToast(msg);
 });
 
@@ -7002,9 +7002,9 @@ const ABR_CFG = {
     UPGRADE_TRIAL_FPS_TOLERANCE: 2,
     SOURCE_FPS_WINDOW_SECONDS: 5,
     UPGRADE_STABLE_MS: 25000,
-    ORIGINAL_UPGRADE_STABLE_MS: 120000,
-    ORIGINAL_UPGRADE_FPS_AVERAGE: 28,
     UPGRADE_TRIAL_MS: 15000,
+    ULTRA_HD_UPGRADE_STABLE_MS: 120000,
+    ULTRA_HD_UPGRADE_MIN_FPS: 28,
 
     UPGRADE_BACKOFF_MS: 90000,
     UPGRADE_BACKOFF_MAX_MS: 600000,
@@ -7037,8 +7037,6 @@ class ABREngine {
         // updateMediaState), but must not be auto-resumed by ABR.
         this.audioOnlyAuto = false;
         this.audioHealthySince = null;
-        this.stableFpsSeconds = 0;
-        this.stableFpsFrames = 0;
         // 0 = unlimited; set from the Battery Status API (e.g. 720 on low
         // battery) and intentionally preserved across reset().
         this.maxLayerHeight = 0;
@@ -7079,14 +7077,38 @@ class ABREngine {
         this.previousJitterMs = null;
         this.bufferGrowthSamples = 0;
         this.resetSourceFpsWindow();
-        this.stableFpsSeconds = 0;
-        this.stableFpsFrames = 0;
+        this.resetSustainedFpsWindow();
     }
 
     resetSourceFpsWindow() {
         this.sourceFpsWindow = [];
         this.sourceWindowSeconds = 0;
         this.sourceFpsAverage = null;
+    }
+
+    resetSustainedFpsWindow() {
+        this.sustainedFpsWindow = [];
+        this.sustainedFpsSeconds = 0;
+        this.sustainedFpsFrames = 0;
+    }
+
+    recordSustainedFps(now, seconds, fps) {
+        if (!(seconds > 0) || !Number.isFinite(fps) || fps <= 0) return;
+        const frames = fps * seconds;
+        this.sustainedFpsWindow.push({ at: now, seconds, frames });
+        this.sustainedFpsSeconds += seconds;
+        this.sustainedFpsFrames += frames;
+        while (this.sustainedFpsWindow.length > 1 &&
+            now - this.sustainedFpsWindow[0].at >= ABR_CFG.ULTRA_HD_UPGRADE_STABLE_MS) {
+            const expired = this.sustainedFpsWindow.shift();
+            this.sustainedFpsSeconds -= expired.seconds;
+            this.sustainedFpsFrames -= expired.frames;
+        }
+    }
+
+    sustainedFpsAverage() {
+        return this.sustainedFpsSeconds > 0
+            ? this.sustainedFpsFrames / this.sustainedFpsSeconds : null;
     }
 
     observeSourceFps(sourceFps, sampleSeconds) {
@@ -7315,6 +7337,12 @@ class ABREngine {
         const height = Number(track.height) || 0;
         if (width <= 0 || height <= 0) return 0;
         return Math.min(width, height);
+    }
+
+    needsUltraHdUpgradeGate(target) {
+        const current = this.trackShortSide(this.currentTrackId);
+        const next = this.trackShortSide(target);
+        return current >= 1080 && current < 1440 && next >= 1440;
     }
 
     // Highest ladder layer whose short side fits the current cap (e.g. 720p
@@ -7588,19 +7616,19 @@ class ABREngine {
             if (healthy) {
                 this.goodMediaStreak++;
                 this.stableSince ??= now;
-                if (Number.isFinite(s.statsFps) && sampleSeconds > 0) {
-                    this.stableFpsSeconds += sampleSeconds;
-                    this.stableFpsFrames += s.statsFps * sampleSeconds;
-                }
                 if (arrivals >= ABR_CFG.SOURCE_FPS_MIN) {
                     const previous = this.arrivalFps || arrivals;
                     this.arrivalFps = previous * 0.8 + arrivals * 0.2;
                 }
+                const sustainedFps = Number.isFinite(s.statsFps) ? s.statsFps
+                    : (Number.isFinite(s.fps) ? s.fps : null);
+                if (sustainedFps !== null) {
+                    this.recordSustainedFps(now, sampleSeconds, sustainedFps);
+                }
             } else {
                 this.goodMediaStreak = 0;
                 this.stableSince = null;
-                this.stableFpsSeconds = 0;
-                this.stableFpsFrames = 0;
+                this.resetSustainedFpsWindow();
                 this.lastReason = bad ? downgradeReason : (fpsLow || averageLow) ? 'fps_low'
                     : upgradeReference === null ? 'no_source_fps'
                     : !Number.isFinite(s.statsFps) ? 'collecting_decoded_fps'
@@ -7689,17 +7717,20 @@ class ABREngine {
             return null;
         }
 
-        const targetNeedsLongObservation = this.trackShortSide(target) >= 1440;
-        const stableRequiredMs = targetNeedsLongObservation
-            ? ABR_CFG.ORIGINAL_UPGRADE_STABLE_MS : ABR_CFG.UPGRADE_STABLE_MS;
-        const stableAverageFps = this.stableFpsSeconds > 0
-            ? this.stableFpsFrames / this.stableFpsSeconds : 0;
-        if (now - this.stableSince < stableRequiredMs ||
-            (targetNeedsLongObservation &&
-                (this.stableFpsSeconds * 1000 < ABR_CFG.ORIGINAL_UPGRADE_STABLE_MS ||
-                    stableAverageFps < ABR_CFG.ORIGINAL_UPGRADE_FPS_AVERAGE))) {
-            this.lastReason = 'observing_stable_playback';
+        const ultraHdGate = this.needsUltraHdUpgradeGate(target);
+        const stableMs = ultraHdGate
+            ? ABR_CFG.ULTRA_HD_UPGRADE_STABLE_MS
+            : ABR_CFG.UPGRADE_STABLE_MS;
+        if (now - this.stableSince < stableMs) {
+            this.lastReason = ultraHdGate ? 'observing_ultra_hd_stability' : 'observing_stable_playback';
             return null;
+        }
+        if (ultraHdGate) {
+            const averageFps = this.sustainedFpsAverage();
+            if (averageFps === null || averageFps < ABR_CFG.ULTRA_HD_UPGRADE_MIN_FPS) {
+                this.lastReason = 'ultra_hd_fps_below_target';
+                return null;
+            }
         }
 
         this.upgradeTrial = { from: this.currentTrackId, fromTrack: this.trackRegistry[this.currentTrackId], target, confirmedAt: null };
