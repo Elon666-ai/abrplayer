@@ -10,7 +10,7 @@ let pageViewName = 'fwh';
 let pageStreamNames = null;
 let pageEmbeddedMode = false;
 let pagePreviewMode = '';
-let pageMode = 'auto'; // 'auto' | 'manual'
+let pageMode = 'manual'; // standalone UI is manual; embedded playback stays auto
 let pageCdnLine = 'ppcdn'; // 'tencent' | 'ppcdn'
 let pageCdnChoice = 'auto'; // 'auto' | 'tencent' | 'ppcdn'
 let pageProtocol = 'webrtc';
@@ -1269,29 +1269,7 @@ function setPageMode(mode) {
   cancelPlayAttempt();
   livePreview.stop();
   playRequestSeq++;
-  pageMode = mode === 'manual' ? 'manual' : 'auto';
-  const isManual = pageMode === 'manual';
-
-  const tabAuto = document.getElementById('tabAutoPlay');
-  const tabManual = document.getElementById('tabManualPlay');
-  if (tabAuto) {
-    tabAuto.classList.toggle('active', !isManual);
-    tabAuto.setAttribute('aria-selected', String(!isManual));
-  }
-  if (tabManual) {
-    tabManual.classList.toggle('active', isManual);
-    tabManual.setAttribute('aria-selected', String(isManual));
-  }
-
-  const playerPage = document.querySelector('.player-page');
-  const apiDocPage = document.getElementById('apiDocPage');
-  if (playerPage) playerPage.style.display = '';
-  if (apiDocPage) apiDocPage.style.display = isManual ? '' : 'none';
-
-  const autoRow = document.getElementById('autoSelectorRow');
-  const manualRow = document.getElementById('manualSelectorRow');
-  if (autoRow) autoRow.style.display = isManual ? 'none' : '';
-  if (manualRow) manualRow.style.display = isManual ? '' : 'none';
+  pageMode = mode === 'auto' ? 'auto' : 'manual';
 
   // Destroy the current player whenever the mode is switched.
   destroyPlayer();
@@ -1305,7 +1283,7 @@ function setPageMode(mode) {
   $('.stat-info').hide();
   $('ul.stat').empty();
 
-  if (isManual) {
+  if (pageMode === 'manual') {
     populateManualQualitySelect();
     updateManualWebrtcUrlPreview();
   } else {
@@ -2209,19 +2187,6 @@ $('#stopPlay').on('click', function() {
   $('ul.stat').empty();
 });
 
-$('#tabAutoPlay').on('click', async function(event) {
-  event.preventDefault();
-  if (pageMode === 'auto') return;
-  setPageMode('auto');
-  await startSelectedQuality();
-});
-
-$('#tabManualPlay').on('click', function(event) {
-  event.preventDefault();
-  if (pageMode === 'manual') return;
-  setPageMode('manual');
-});
-
 $('#manual-path').on('keydown', function(event) {
   if (event.key === 'Enter') {
     event.preventDefault();
@@ -2561,6 +2526,7 @@ document.addEventListener('DOMContentLoaded', async function() {
     if (typeof initRecordDurationConfig === 'function') initRecordDurationConfig();
     const params = new URLSearchParams(window.location.search);
     applyEmbeddedMode(params);
+    pageMode = pageEmbeddedMode ? 'auto' : 'manual';
     initPlaybackStatContext(params);
     pageProtocol = normalizePlaybackProtocol(params.get('protocol'));
     syncProtocolSelects();
@@ -2593,11 +2559,17 @@ document.addEventListener('DOMContentLoaded', async function() {
       markEmbedControlReady();
       return;
     }
+    if (!pageEmbeddedMode) {
+      populateManualQualitySelect();
+      updateManualWebrtcUrlPreview();
+      markEmbedControlReady();
+      return;
+    }
     updateAutoWebrtcUrlPreview();
     // A page load has no user gesture. Browsers may reject an audible play()
     // even after the WebRTC connection is receiving media. Start muted; the
     // viewer can unmute explicitly.
-    if ((pageEmbeddedMode && isTruthyParam(params.get('autoplay'))) || !pageEmbeddedMode) {
+    if (isTruthyParam(params.get('autoplay'))) {
       if (!playerMuted && typeof setPlayerMuted === 'function') {
         console.log('[PlayerAudio] starting autoplay muted; use the volume button to enable sound.');
         setPlayerMuted(true);

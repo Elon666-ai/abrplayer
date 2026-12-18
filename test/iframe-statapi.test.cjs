@@ -160,10 +160,10 @@ test('an unsupported env skips reporting and leaves playback available', async (
   assert.deepEqual(player.stats, []);
 });
 
-test('direct playback reports all events when the URL includes a user ID', async () => {
+test('direct page reports all events when the URL includes a user ID', async () => {
   const player = await loadPlayer({ embedded: '0', env: 'uat', gameUserId: '000123' }, { iframe: false });
   await player.report();
-  assert.equal(player.playbackStarts(), 1);
+  assert.equal(player.playbackStarts(), 0);
   assert.deepEqual(player.hostEvents, []);
   assert.deepEqual(player.stats.map(({ url }) => url), statPaths.map(path => 'https://stat-uat.example.com' + path));
   assert.ok(player.stats.every(({ body }) => body.gameUserId === '000123' && body.gameRound === ''));

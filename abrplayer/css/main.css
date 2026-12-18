@@ -39,36 +39,6 @@ nav ul, nav ul li, nav ul li a {
   padding: 10px;
 }
 
-.app-tabs {
-  display: flex;
-  justify-content: center;
-  gap: 8px;
-  padding: 16px 12px 4px;
-}
-
-.app-tab {
-  padding: 8px 18px;
-  border: 1px solid #dce5e2;
-  border-radius: 999px;
-  background: #fff;
-  color: #40534c;
-  font-family: inherit;
-  font-size: 14px;
-  font-weight: 700;
-  line-height: 1.2;
-  cursor: pointer;
-}
-
-.app-tab:hover {
-  background: #eef4f2;
-}
-
-.app-tab.active {
-  border-color: #126d54;
-  background: #126d54;
-  color: #fff;
-}
-
 .player-page {
   width: min(calc(100% - 32px), 1080px);
   max-width: 1080px;
@@ -639,7 +609,7 @@ body.embedded-player #timestamp,
 body.embedded-player .selector-row,
 body.embedded-player .webrtc-field,
 body.embedded-player .player-actions,
-body.embedded-player .app-tabs {
+body.embedded-player .api-doc-page {
   display: none !important;
 }
 
@@ -1053,8 +1023,7 @@ body:not(.embedded-player) .live-stage :is(#local-video, #ppcdn-player) {
   color: #ae3434;
 }
 
-.playback-panel :is(button, select, input):focus-visible,
-.app-tab:focus-visible {
+.playback-panel :is(button, select, input):focus-visible {
   outline: 2px solid #168565;
   outline-offset: 2px;
 }
@@ -1122,17 +1091,6 @@ body:not(.embedded-player) .live-stage :is(#local-video, #ppcdn-player) {
 }
 
 @media (max-width: 900px), (max-height: 540px) and (orientation: landscape) and (max-width: 1024px) {
-  .app-tabs {
-    padding: 10px 8px 2px;
-  }
-
-  .app-tab {
-    flex: 1 1 0;
-    min-width: 0;
-    padding: 8px 10px;
-    font-size: 13px;
-  }
-
   body:not(.embedded-player) :is(.player-page, .api-doc-page) {
     width: 100%;
     max-width: none;

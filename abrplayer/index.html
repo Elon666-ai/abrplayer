@@ -7,15 +7,10 @@
     <title>WebRTC Player(tencent)</title>
     <link rel="icon" href="./favicon.ico">
     <link type="text/css" rel="stylesheet" href="./css/materialize.min.css">
-  <link type="text/css" rel="stylesheet" href="./css/main.css?v=1.0.31">
+  <link type="text/css" rel="stylesheet" href="./css/main.css?v=1.0.32">
   </head>
   <body>
     <link href="https://fonts.googleapis.com/icon?family=Material+Icons" rel="stylesheet">
-
-    <nav class="app-tabs" role="tablist" aria-label="Player pages">
-      <button type="button" id="tabAutoPlay" class="app-tab active" role="tab" aria-selected="true">Auto Play</button>
-      <button type="button" id="tabManualPlay" class="app-tab" role="tab" aria-selected="false">Manual Play &amp; API Doc</button>
-    </nav>
 
     <!-- <nav class="blue darken-1">
       <div class="nav-wrapper container">
@@ -77,56 +72,7 @@
                 <output id="playerVolumeValue" for="playerVolume">100%</output>
               </label>
             </div>
-            <div class="selector-row" id="autoSelectorRow">
-              <!-- selectors -->
-              <div class="input-field selector-field selector-field-cdn">
-                <select id="cdn-line-select" class="browser-default">
-                  <option value="auto" selected>Auto</option>
-                  <option value="tencent">tencent</option>
-                  <option value="ppcdn">ppcdn</option>
-                </select>
-                <label for="cdn-line-select">CDN</label>
-              </div>
-
-              <div class="input-field selector-field selector-field-protocol">
-                <select id="protocol-select" class="browser-default">
-                  <option value="webrtc" selected>WebRTC</option>
-                  <option value="http-flv">HTTP-FLV</option>
-                  <option value="hls">HLS</option>
-                </select>
-                <label for="protocol-select">Protocol</label>
-              </div>
-
-              <div class="input-field selector-field selector-field-site">
-                <select id="stream-select" class="browser-default">
-                  <option value="" selected>loading...</option>
-                </select>
-                <label for="stream-select">Studio</label>
-              </div>
-
-              <div class="input-field selector-field selector-field-view">
-                <select id="view-select" class="browser-default">
-                  <option value="fwh" selected>fwh</option>
-                  <option value="fwv">fwv</option>
-                </select>
-                <label for="view-select">View</label>
-              </div>
-
-              <div class="input-field selector-field selector-field-quality">
-                <select id="quality-select" class="browser-default">
-                  <option value="auto" selected>auto</option>
-                  <option value="original">Original</option>
-                  <option value="high">High</option>
-                  <option value="standard">Standard</option>
-                  <option value="economic">Economic</option>
-                  <option value="bottom">audio</option>
-                </select>
-                <label for="quality-select">Quality</label>
-              </div>
-
-            </div>
-
-            <div class="selector-row" id="manualSelectorRow" style="display:none;">
+            <div class="selector-row" id="manualSelectorRow">
               <div class="input-field selector-field selector-field-cdn">
                 <select id="cdn-line-select-manual" class="browser-default">
                   <option value="tencent" selected>tencent</option>
@@ -170,7 +116,7 @@
       </div>
     </div>
 
-    <div id="apiDocPage" class="section container api-doc-page" style="display:none;">
+    <div id="apiDocPage" class="section container api-doc-page">
       <div class="api-doc-header">
         <span class="download-kicker">DOCUMENTATION</span>
         <h4>API reference</h4>
@@ -380,7 +326,7 @@ frame.contentWindow.postMessage({
     <script src="./js/ppcdn/ppcdn.js?v=1.0.83"></script>
     <script src="./js/v3/http-stream.js?v=1.0.3"></script>
     <script src="./js/v3/live-preview.js?v=5"></script>
-    <script src="./js/v3/main.js?v=1.0.73"></script>
+    <script src="./js/v3/main.js?v=1.0.74"></script>
 
     <!-- <script src="./js/main-v1.0.3.js"></script> -->
   </body>
