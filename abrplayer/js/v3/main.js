@@ -11,7 +11,7 @@ let pageStreamNames = null;
 let pageEmbeddedMode = false;
 let pagePreviewMode = '';
 let pageMode = 'auto'; // 'auto' | 'manual'
-let pageCdnLine = 'tencent'; // 'tencent' | 'ppcdn'
+let pageCdnLine = 'ppcdn'; // 'tencent' | 'ppcdn'
 let pageCdnChoice = 'auto'; // 'auto' | 'tencent' | 'ppcdn'
 let pageProtocol = 'webrtc';
 let ppcdnStatsVisible = false;
@@ -115,7 +115,8 @@ function setPlaybackProtocol(value) {
 }
 
 function preferredCdnLine() {
-  return normalizeCdnLine(getCookie('phil_preferred_cdn'));
+  const value = getCookie('phil_preferred_cdn');
+  return value === 'tencent' || value === 'ppcdn' ? value : 'ppcdn';
 }
 
 function selectCdnLine(line) {
@@ -466,11 +467,11 @@ function tryOtherCdn(info) {
     });
     return true;
   }
-  console.warn('[CDN] Both lines failed; retrying from tencent in 90 s.');
+  console.warn('[CDN] Both lines failed; retrying from ppcdn in 90 s.');
   startup.timer = setTimeout(() => {
     if (cdnStartup !== startup) return;
     setNextPlayTrigger('cdn-retry');
-    restartCdnLine('tencent', false);
+    restartCdnLine('ppcdn', false);
   }, CDN_RETRY_DELAY_MS);
   return false;
 }

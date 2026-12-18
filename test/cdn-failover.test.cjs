@@ -78,32 +78,32 @@ async function openPlayer(t, { query = '', cookie = '' } = {}) {
 
 const resultEvents = player => player.events.filter(event => ['onSuccess', 'onError'].includes(event.type));
 
-test('Tencent falls back to PPCDN and only a successful line is remembered for eight hours', async t => {
+test('PPCDN falls back to Tencent and only a successful line is remembered for eight hours', async t => {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
   const player = await openPlayer(t);
-  assert.deepEqual(player.starts, ['tencent']);
-  assert.deepEqual(player.cdnLogs, ['[CDN] Selected tencent (mode=auto)']);
+  assert.deepEqual(player.starts, ['ppcdn']);
+  assert.deepEqual(player.cdnLogs, ['[CDN] Selected ppcdn (mode=auto)']);
   const requestId = player.run('activePlayRequestId');
   await player.fail();
-  assert.deepEqual(player.starts, ['tencent', 'ppcdn']);
-  assert.deepEqual(player.cdnLogs, ['[CDN] Selected tencent (mode=auto)', '[CDN] Selected ppcdn (mode=auto)']);
+  assert.deepEqual(player.starts, ['ppcdn', 'tencent']);
+  assert.deepEqual(player.cdnLogs, ['[CDN] Selected ppcdn (mode=auto)', '[CDN] Selected tencent (mode=auto)']);
   assert.deepEqual(resultEvents(player), []);
   assert.ok(!player.cookies.some(cookie => cookie.startsWith('phil_preferred_cdn=')));
   player.succeed();
-  assert.deepEqual(resultEvents(player).map(({ cdn, requestId: id }) => [cdn, id]), [['ppcdn', requestId]]);
-  const cookie = player.cookies.find(value => value.startsWith('phil_preferred_cdn=ppcdn;'));
+  assert.deepEqual(resultEvents(player).map(({ cdn, requestId: id }) => [cdn, id]), [['tencent', requestId]]);
+  const cookie = player.cookies.find(value => value.startsWith('phil_preferred_cdn=tencent;'));
   assert.equal(new Date(cookie.match(/expires=([^;]+)/)[1]).getTime() - Date.now(), 8 * 60 * 60 * 1000);
 
-  const refreshed = await openPlayer(t, { cookie: 'phil_preferred_cdn=ppcdn' });
-  assert.deepEqual(refreshed.starts, ['ppcdn']);
-  assert.deepEqual(refreshed.cdnLogs, ['[CDN] Selected ppcdn (mode=auto)']);
+  const refreshed = await openPlayer(t, { cookie: 'phil_preferred_cdn=tencent' });
+  assert.deepEqual(refreshed.starts, ['tencent']);
+  assert.deepEqual(refreshed.cdnLogs, ['[CDN] Selected tencent (mode=auto)']);
   await refreshed.fail();
   refreshed.succeed();
-  assert.deepEqual(refreshed.starts, ['ppcdn', 'tencent']);
-  assert.ok(refreshed.cookies.some(value => value.startsWith('phil_preferred_cdn=tencent;')));
+  assert.deepEqual(refreshed.starts, ['tencent', 'ppcdn']);
+  assert.ok(refreshed.cookies.some(value => value.startsWith('phil_preferred_cdn=ppcdn;')));
 });
 
-test('after both lines fail retry waits ninety seconds and restarts Tencent', async t => {
+test('after both lines fail retry waits ninety seconds and restarts PPCDN', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const player = await openPlayer(t, { cookie: 'phil_preferred_cdn=ppcdn' });
   await player.fail();
@@ -113,9 +113,9 @@ test('after both lines fail retry waits ninety seconds and restarts Tencent', as
   t.mock.timers.tick(89999);
   assert.equal(player.starts.length, 2);
   t.mock.timers.tick(1);
-  assert.deepEqual(player.starts, ['ppcdn', 'tencent', 'tencent']);
+  assert.deepEqual(player.starts, ['ppcdn', 'tencent', 'ppcdn']);
   await player.fail();
-  assert.equal(player.starts.at(-1), 'ppcdn');
+  assert.equal(player.starts.at(-1), 'tencent');
 });
 
 test('a silent startup times out and stopping cancels a pending recovery', async t => {
@@ -123,11 +123,11 @@ test('a silent startup times out and stopping cancels a pending recovery', async
   const player = await openPlayer(t);
   t.mock.timers.tick(30000);
   await Promise.resolve();
-  assert.deepEqual(player.starts, ['tencent', 'ppcdn']);
+  assert.deepEqual(player.starts, ['ppcdn', 'tencent']);
   player.fail();
   player.stop();
   t.mock.timers.tick(90000);
-  assert.deepEqual(player.starts, ['tencent', 'ppcdn']);
+  assert.deepEqual(player.starts, ['ppcdn', 'tencent']);
 });
 
 test('a pinned CDN does not fail over, and an autoplay block does not change preference', async t => {
@@ -141,10 +141,10 @@ test('a pinned CDN does not fail over, and an autoplay block does not change pre
   const automatic = await openPlayer(t);
   automatic.run('notifyAutoplayBlocked({})');
   t.mock.timers.tick(90000);
-  assert.deepEqual(automatic.starts, ['tencent']);
+  assert.deepEqual(automatic.starts, ['ppcdn']);
   assert.ok(!automatic.cookies.some(value => value.startsWith('phil_preferred_cdn=')));
   automatic.succeed();
-  assert.ok(automatic.cookies.some(value => value.startsWith('phil_preferred_cdn=tencent;')));
+  assert.ok(automatic.cookies.some(value => value.startsWith('phil_preferred_cdn=ppcdn;')));
   assert.equal(resultEvents(automatic).length, 1);
 });
 
@@ -166,6 +166,7 @@ test('HTTP-FLV uses the Tencent signer and the configured PPCDN playback URL', a
       'https://ppcdn.example/account/' + stream + '/h264.' + (protocol === 'hls' ? 'm3u8' : 'flv') + '?txTime=123&txSecret=abc'
     };
   `);
+  player.run("pageCdnLine = 'tencent'");
   const autoTencent = await player.run("resolveHttpStreamSource(false, 'http-flv')");
   assert.equal(autoTencent.stream, 'configured_standard');
   assert.equal(autoTencent.url, 'https://tencent.example/live/signed.flv?txSecret=token');

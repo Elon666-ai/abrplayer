@@ -90,7 +90,7 @@ frame.contentWindow.postMessage({ action: 'setQuality', quality: 'economic' }, '
 | `site` | `studio_demo1`、`studio_demo2`，或流名/`demo1-fwh` 等 | 切换现场；单独切换 site 时会使用该 site 的默认 view。 |
 | `view` | `fwh`、`fwv` | 切换横屏/竖屏视角。 |
 | `quality` | `auto`、`original`、`high`、`standard`、`economic`、`bottom` / `audio-only` | 切换质量档位。 |
-| `cdn` | `auto`、`tencent`、`ppcdn` | 自动选择或固定 CDN 线路。 |
+| `cdn` | `auto`、`tencent`、`ppcdn` | 自动选择（PPCDN 优先，失败切 Tencent）或固定 CDN 线路。 |
 | `muted` | `true` / `false` / `1` / `0` | 设置静音。 |
 | `type: 'abrplayer:play'` | - | 用当前选择重新起播。 |
 | `type: 'abrplayer:getState'` | - | 请求播放器回传当前状态。 |
@@ -263,9 +263,9 @@ TCP 重点看帧是否积压以及缓冲延迟和 RTT。UDP 也用 RTP 丢包率
 
 ## CDN 自动选线
 
-省略 `cdn` 或指定 `cdn=auto` 时，默认从 Tencent 起播。浏览器已有 8 小时内记录的
+省略 `cdn` 或指定 `cdn=auto` 时，默认从 PPCDN 起播。浏览器已有 8 小时内记录的
 成功线路时，先尝试该线路。起播失败会立即尝试另一条线路，两条都失败时向宿主回传
-`onError`，并在 90 秒后从 Tencent 重新尝试。实际播放成功后更新优先线路。
+`onError`，并在 90 秒后从 PPCDN 重新尝试。实际播放成功后更新优先线路。
 
 ## ppcdn 线路 ABR
 
