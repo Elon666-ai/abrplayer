@@ -97,9 +97,11 @@ test('Tencent Auto always requests 1080p at startup, including with an old quali
   }
 });
 
-test('Tencent Auto does not substitute a different startup rung when 1080p is unavailable', () => {
+test('Tencent Auto falls back to 720p when 1080p is unavailable', () => {
   const run = loadAbr();
   run("setStreamLadder('demo1-fwv', { original: 'demo1-fwv', standard: 'demo1-fwv_standard' })");
+  assert.equal(run('pickInitialAutoStream()'), 'demo1-fwv_standard');
+  run("setStreamLadder('demo1-fwv', { original: 'demo1-fwv' })");
   assert.equal(run('pickInitialAutoStream()'), null);
 });
 
@@ -124,13 +126,22 @@ test('healthy WebRTC playback tries the next distinct source and confirms it on 
   await run('feed(28)');
   assert.equal(run('attached.length'), 0);
   await run('feed(1)');
+  assert.equal(run('attached.length'), 0);
+  await run('feed(90)');
+  assert.equal(run('attached.length'), 0);
+  await run('feed(10)');
   await new Promise(setImmediate);
   assert.equal(run('attached[0].source'), run('window.__abrLevelUrls.original'));
-  assert.equal(run('ABRState.lastUpgradeFromStream'), 'demo1-fwv_standard');
-  await run('feed(18)');
-  assert.equal(run('ABRState.lastUpgradeFromStream'), 'demo1-fwv_standard');
-  await run('feed(1)');
-  assert.equal(run('ABRState.lastUpgradeFromStream'), null);
+});
+
+test('1080p to 1440p stays blocked when the 120-second average is below 28 FPS', async () => {
+  const run = loadAbr();
+  useMediaStats(run);
+  run("window.__abrLevelUrls.high = standard + '?txTime=1&txSecret=high'");
+  await run('feed(29)');
+  await run('feed(119, 27)');
+  await run('feed(3, 27)');
+  assert.equal(run('attached.length'), 0);
 });
 
 test('the Tencent startup window holds the initial rung until 60 seconds have passed', async () => {

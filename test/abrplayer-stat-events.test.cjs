@@ -190,6 +190,25 @@ test('Tencent keeps the current connection after foregrounding if frames are dis
   assert.ok(player.logs.some(message => message.includes('displayed delta=120')));
 });
 
+test('Tencent ignores stale hidden-page stall time after returning to the foreground', async t => {
+  const player = loadPlayer(t);
+  await player.attach(high);
+  player.run(`
+    autoSelectActive = true;
+    ABRState.currentStreamHasPlayed = true;
+    tcplayer.__abrBufferingSince = Date.now() - 382198;
+    tcplayer.__abrLastVideoAt = Date.now() - 382198;
+    document.visibilityState = 'hidden';
+    recordPageHidden('visibilitychange');
+    document.visibilityState = 'visible';
+    handlePageResume('visibilitychange', 60000);
+  `);
+  assert.equal(player.run('tcplayer.__abrBufferingSince'), 0);
+  assert.equal(player.run('tcplayer.__abrLastVideoAt'), player.run('Date.now()'));
+  assert.equal(player.run('maybeDowngradeForMediaStall()'), false);
+  assert.equal(player.run('tcplayer.__abrResumeRecoveryPending'), true);
+});
+
 test('Tencent video-only diagnostic negotiates without audio and keeps native presentation', async t => {
   const player = loadPlayer(t);
   await player.attach(high);

@@ -8,6 +8,8 @@ const CONFIG = {
   MEDIA_SETTLE_MS: 4000,
   MEDIA_DOWNGRADE_MS: 3000,
   MEDIA_UPGRADE_HEALTHY_MS: 25000,
+  ORIGINAL_UPGRADE_HEALTHY_MS: 120000,
+  ORIGINAL_UPGRADE_FPS_AVERAGE: 28,
   MEDIA_DELAY_BASELINE_MS: 5000,
   UPGRADE_PROBATION_MS: 15000,
   UPGRADE_PROBATION_HEALTHY_MS: 12000,
@@ -892,6 +894,11 @@ function recordVideoProgress(player, video) {
         player.__abrStallReported = false;
     }
     player.__abrVideoStallSince = 0;
+    if (player.__abrResumeRecoveryPending) {
+        player.__abrResumeRecoveryPending = false;
+        player.__abrMediaStallHandled = false;
+        resetTencentStall(player);
+    }
     if (Number.isFinite(frames)) player.__abrLastVideoFrames = frames;
     if (Number.isFinite(bytes)) player.__abrLastVideoBytes = bytes;
     player.__abrLastVideoAt = now;
@@ -965,6 +972,7 @@ function maybeDowngradeForMediaStall() {
     const player = tcplayer;
     if (!player) return false;
     const now = Date.now();
+    if (player.__abrResumeRecoveryPending && now < (ABRState.resumeGraceUntil || 0)) return false;
     if (player.__abrBufferingSince && downgradeForHeavyLag(now - player.__abrBufferingSince, 'buffering')) return true;
     // A hidden or suspended tab can stop emitting stats without a video stall.
     if (!player.__abrMediaSeen || !player.__abrLastStatsAt
@@ -1167,7 +1175,11 @@ function recordPageHidden(reason) {
     if (resumeVerifyTimer) clearTimeout(resumeVerifyTimer);
     resumeCheckTimer = resumeVerifyTimer = null;
     resetTencentStall(tcplayer);
-    if (tcplayer) tcplayer.__abrLastVideoAt = 0;
+    if (tcplayer) {
+        tcplayer.__abrLastVideoAt = 0;
+        tcplayer.__abrResumeRecoveryPending = true;
+        tcplayer.__abrMediaStallHandled = false;
+    }
     console.log(`[Power] Page hidden (${reason}); stream=${ABRState.currentStream || '-'}, switching=${ABRState.isSwitching ? 'yes' : 'no'}.`);
 }
 
@@ -1194,6 +1206,11 @@ function handlePageResume(reason, hiddenForOverride) {
     console.log(`[Power] Page visible again after ${hiddenFor} ms (${reason}); checking playback.`);
     resetTencentMediaQuality(tcplayer);
     if (!tcplayer) return;
+    resetTencentStall(tcplayer);
+    tcplayer.__abrLastVideoAt = now;
+    tcplayer.__abrLastStatsAt = now;
+    tcplayer.__abrResumeRecoveryPending = true;
+    tcplayer.__abrMediaStallHandled = false;
     tcplayer.__abrUpgradeTrialMonitorAt = 0;
     if (ABRState.isSwitching) {
         // The switch watchdog owns this attempt and already extends or rebuilds
@@ -1623,7 +1640,8 @@ function observeTencentMediaQuality(player, sample) {
         elapsed < 0 || elapsed > CONFIG.MEDIA_SAMPLE_MAX_MS) {
         player.__abrMediaQuality = {
             sample, minRtt: Infinity, delayBaseline: null,
-            settledMs: 0, badMs: 0, healthyMs: 0, trialMs: 0, trialHealthyMs: 0
+            settledMs: 0, badMs: 0, healthyMs: 0, fpsAverageMs: 0, fpsAverageFrames: 0,
+            trialMs: 0, trialHealthyMs: 0
         };
         return;
     }
@@ -1674,7 +1692,18 @@ function observeTencentMediaQuality(player, sample) {
         decodedFps !== null && decodedFps >= threshold && !froze &&
         (!Number.isFinite(fps) || fps >= threshold) && audioSamples !== 0);
     state.badMs = bad ? state.badMs + decisionMs : 0;
-    state.healthyMs = healthy ? state.healthyMs + decisionMs : 0;
+    if (healthy) {
+        state.healthyMs += decisionMs;
+        const measuredFps = Number.isFinite(fps) ? fps : decodedFps;
+        if (Number.isFinite(measuredFps)) {
+            state.fpsAverageMs += decisionMs;
+            state.fpsAverageFrames += measuredFps * decisionMs;
+        }
+    } else {
+        state.healthyMs = 0;
+        state.fpsAverageMs = 0;
+        state.fpsAverageFrames = 0;
+    }
 
     const details = `transport=${protocol || '-'} fps=${decodedFps?.toFixed(1) ?? '-'} ` +
         `rtpLoss=${lost ?? '-'} jitterDelayMs=${delay === null ? '-' : Math.round(delay * 1000)} ` +
@@ -1701,11 +1730,17 @@ function observeTencentMediaQuality(player, sample) {
         return;
     }
 
-    if (state.healthyMs < CONFIG.MEDIA_UPGRADE_HEALTHY_MS || ABRState.lowPowerMode ||
-        Date.now() < ABRState.upgradeBackoffUntil || !playbackHealthyForUpgrade()) return;
-
     const target = getNextQualityStreamName(getCurrentStreamIndex());
-    if (target) performUpgrade(target, `WebRTC playback healthy for ${Math.round(state.healthyMs / 1000)}s (${details})`);
+    if (!target) return;
+    const originalUpgrade = getQualityKey(getStreamProfile(target)) === 'original';
+    const healthyRequiredMs = originalUpgrade
+        ? CONFIG.ORIGINAL_UPGRADE_HEALTHY_MS : CONFIG.MEDIA_UPGRADE_HEALTHY_MS;
+    const averageFps = state.fpsAverageMs > 0 ? state.fpsAverageFrames / state.fpsAverageMs : 0;
+    if (state.healthyMs < healthyRequiredMs ||
+        (originalUpgrade && (state.fpsAverageMs < healthyRequiredMs || averageFps < CONFIG.ORIGINAL_UPGRADE_FPS_AVERAGE)) ||
+        ABRState.lowPowerMode || Date.now() < ABRState.upgradeBackoffUntil || !playbackHealthyForUpgrade()) return;
+    performUpgrade(target, `WebRTC playback healthy for ${Math.round(state.healthyMs / 1000)}s` +
+        `${originalUpgrade ? ` avgFps=${averageFps.toFixed(1)}` : ''} (${details})`);
 }
 
 // A fatal player error keeps the emergency landing unless there is an upgrade

@@ -1003,7 +1003,7 @@ function previewGridStreamForQuality(quality) {
 }
 
 function pickInitialAutoStream() {
-  return getPreferredStreamForQuality('high');
+  return getPreferredStreamForQuality('high') || getPreferredStreamForQuality('standard');
 }
 
 let autoPreviewRequestId = 0;
@@ -1216,14 +1216,15 @@ async function startSiteAbr(siteName) {
 
   const pick = pickInitialAutoStream();
   if (!pick) {
-    notifyPlayFailure({ reason: 'no-url', message: 'no 1080p auto start stream' });
+    notifyPlayFailure({ reason: 'no-url', message: 'no 1080p or 720p auto start stream' });
     return;
   }
 
   ABRState.currentStream = pick;
   syncStreamSelectValue(pick);
   syncViewSelectValue(viewNameFromStream(pick));
-  console.log(`[Init] selected site=${pageSiteName}, view=${pageViewName}, quality=auto, startupQuality=1080p, stream=${pick}`);
+  const startupQuality = getQualityKey(getStreamProfile(pick)) === 'high' ? '1080p' : '720p';
+  console.log(`[Init] selected site=${pageSiteName}, view=${pageViewName}, quality=auto, startupQuality=${startupQuality}, stream=${pick}`);
   const playbackStream = typeof getPlaybackStreamForRequest === 'function'
       ? getPlaybackStreamForRequest(pick)
       : pick;
