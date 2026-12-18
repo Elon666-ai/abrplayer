@@ -166,8 +166,28 @@ test('Tencent rebuilds the same rung if packets arrive after foregrounding but f
     total += 120;
     dropped += 114;
   `);
-  player.tick(4000);
+  player.tick(10000);
+  await new Promise(setImmediate);
   assert.equal(player.run('resumed'), 'demo1-fwh_high:resume');
+});
+
+test('Tencent keeps a connected session instead of rebuilding on a slow foreground repaint', async t => {
+  const player = loadPlayer(t);
+  await player.attach(high);
+  player.run(`
+    autoSelectActive = true;
+    let total = 300;
+    const video = { getVideoPlaybackQuality: () => ({ totalVideoFrames: total, droppedVideoFrames: 0 }) };
+    getActiveVideoElement = () => video;
+    getTencentPlaybackPeer = () => ({ connectionState: 'connected' });
+    let rebuilt = false;
+    safeSwitchToStream = () => { rebuilt = true; };
+    handlePageResume('visibilitychange', 10000);
+  `);
+  player.tick(1500);
+  player.tick(10000);
+  await new Promise(setImmediate);
+  assert.equal(player.run('rebuilt'), false);
 });
 
 test('Tencent keeps the current connection after foregrounding if frames are displayed again', async t => {
@@ -185,9 +205,9 @@ test('Tencent keeps the current connection after foregrounding if frames are dis
   `);
   player.tick(1500);
   player.run('total += 120');
-  player.tick(4000);
+  player.tick(10000);
+  await new Promise(setImmediate);
   assert.equal(player.run('rebuilt'), false);
-  assert.ok(player.logs.some(message => message.includes('displayed delta=120')));
 });
 
 test('Tencent ignores stale hidden-page stall time after returning to the foreground', async t => {

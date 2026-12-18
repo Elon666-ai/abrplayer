@@ -1,6 +1,6 @@
 const CONFIG = {
   DEBUG: new URLSearchParams(window.location?.search).getAll('debug').includes('verbose'),
-  SCRIPT_VERSION: 'v1.5.37',
+  SCRIPT_VERSION: 'v1.5.38',
   MONITOR_INTERVAL_MS: 2000,
   ABR_LOG_INTERVAL_MS: 60000,
   MEDIA_SAMPLE_MAX_MS: 3000,
@@ -59,11 +59,11 @@ const CONFIG = {
   // Short tab switches are not a suspension; below this the page is left alone.
   RESUME_MIN_HIDDEN_MS: 3000,
   RESUME_CHECK_DELAY_MS: 1500,
-  RESUME_MEDIA_GRACE_MS: 4000,
+  RESUME_MEDIA_GRACE_MS: 10000,
   RESUME_MIN_PLAYBACK_FPS: 10,
   // Must cover RESUME_CHECK_DELAY_MS + RESUME_MEDIA_GRACE_MS: the freeze detector
   // must not turn a just-resumed player into a 360p drop before it is checked.
-  RESUME_STALL_GRACE_MS: 8000,
+  RESUME_STALL_GRACE_MS: 15000,
   RESUME_REBUILD_COOLDOWN_MS: 15000,
   // A pause is only the viewer's when it follows a real input gesture; a
   // programmatic/autoplay/suspension pause must still be resumed on return.
@@ -1040,7 +1040,6 @@ function resumeIosVideo(player, fromGesture = false) {
         }
         const delay = CONFIG.IOS_VIDEO_RESUME_DELAYS_MS[attempt];
         if (delay === undefined) {
-            console.warn('[Power] iOS video remains paused; waiting for a tap to resume.');
             return;
         }
         recovery.timer = setTimeout(() => {
@@ -1087,10 +1086,8 @@ function setLowPowerMode(active, reason) {
     ABRState.lowPowerMode = active;
     if (active) {
         ABRState.consecutiveHighCount = 0;
-        console.warn(`[Power] Low power mode ON (${reason}); ABR mode pauses upgrades and caps playback at 720p (manual picks are not capped).`);
         enforceLowPowerQualityCap(`low power on: ${reason}`);
     } else {
-        console.log(`[Power] Low power mode OFF (${reason}).`);
     }
 }
 
@@ -1101,7 +1098,6 @@ function applyBatteryState(battery, reason) {
     ABRState.batteryLevel = Number.isFinite(level) ? level : null;
     ABRState.batteryCharging = charging;
     const pct = ABRState.batteryLevel === null ? '?' : `${Math.round(ABRState.batteryLevel * 100)}%`;
-    console.log(`[Power] battery level=${pct} charging=${charging ? 'yes' : 'no'} (${reason})`);
     setLowPowerMode(ABRState.batteryLevel !== null && !charging && ABRState.batteryLevel <= CONFIG.BATTERY_LOW_LEVEL,
         `battery ${pct}, charging=${charging ? 'yes' : 'no'}`);
 }
@@ -1164,7 +1160,6 @@ function initPowerMonitor() {
             });
         }).catch(function () {});
     } else {
-        console.log('[Power] Battery Status API unavailable (iOS Safari has none); page suspension is the only low-power signal.');
     }
 }
 
@@ -1180,7 +1175,6 @@ function recordPageHidden(reason) {
         tcplayer.__abrResumeRecoveryPending = true;
         tcplayer.__abrMediaStallHandled = false;
     }
-    console.log(`[Power] Page hidden (${reason}); stream=${ABRState.currentStream || '-'}, switching=${ABRState.isSwitching ? 'yes' : 'no'}.`);
 }
 
 function handlePageResume(reason, hiddenForOverride) {
@@ -1203,7 +1197,6 @@ function handlePageResume(reason, hiddenForOverride) {
     ABRState.lastMonitorTickAt = now;
     ABRState.resumeSeq += 1;
     ABRState.resumeGraceUntil = now + CONFIG.RESUME_STALL_GRACE_MS;
-    console.log(`[Power] Page visible again after ${hiddenFor} ms (${reason}); checking playback.`);
     resetTencentMediaQuality(tcplayer);
     if (!tcplayer) return;
     resetTencentStall(tcplayer);
@@ -1248,11 +1241,9 @@ function checkPlaybackAfterResume(seq, hiddenFor) {
     if (player.__abrAutoplayBlocked) return;
     if (ABRState.isSwitching) return;
     if (ABRState.userPaused) {
-        console.log('[Power] Page resumed while the viewer had paused playback; leaving it paused.');
         return;
     }
     if (typeof player.paused === 'function' && player.paused()) {
-        console.warn('[Power] Player is paused after the page resumed; resuming playback.');
         if (isIosPlaybackDevice() && !isAudioOnlyStream(ABRState.currentStream, currentWebrtcUrl)) resumeIosVideo(player);
         else forcePlayerPlayback(player);
     }
@@ -1274,10 +1265,15 @@ function checkPlaybackAfterResume(seq, hiddenFor) {
         const resumed = current.source === 'received' ? frames > 0 || current.bytes > (snapshot.bytes || 0) :
             frames >= CONFIG.RESUME_MIN_PLAYBACK_FPS * CONFIG.RESUME_MEDIA_GRACE_MS / 1000;
         if (resumed) {
-            console.log(`[Power] Video is flowing again after resume (${current.source} delta=${frames}).`);
             return;
         }
-        console.warn(`[Power] Video recovery stalled (${current.source} delta=${frames} in ${CONFIG.RESUME_MEDIA_GRACE_MS} ms).`);
+        const peer = getTencentPlaybackPeer(player);
+        const peerState = peer?.connectionState;
+        const peerDead = !peer || peerState === 'failed' || peerState === 'closed' || peerState === 'disconnected';
+        if (!peerDead) {
+            forcePlayerPlayback(player);
+            return;
+        }
         rebuildAfterResume(hiddenFor);
     }, CONFIG.RESUME_MEDIA_GRACE_MS);
 }
@@ -2147,7 +2143,6 @@ function attachPlayer(options) {
               && Date.now() - ABRState.lastUserInputAt < pauseWindow) {
               ABRState.userPaused = true;
               cancelIosVideoResume(player);
-              console.log('[Power] Playback paused by the viewer.');
           } else {
               resumeIosVideo(player);
           }
@@ -2316,7 +2311,6 @@ function startMonitorLoop() {
             // The interval did not run for a full window: the page was frozen
             // without a visibility event (or the event was missed). Treat it as
             // a resume so a zombie player is not left alone.
-            console.warn(`[Power] Monitor loop gap ${tickAt - lastTickAt} ms; treating it as a page resume.`);
             handlePageResume('timer gap', tickAt - lastTickAt);
         }
         if (!tcplayer || !autoSelectActive || !ABRState.currentStream) return;
