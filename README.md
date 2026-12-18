@@ -2,6 +2,8 @@
 
 AbrPlayer 支持腾讯和 PPCDN 线路，以及 WebRTC、HTTP-FLV 和 HLS 播放。腾讯 WebRTC 根据当前播放质量自动选择画质，PPCDN 由其 SDK 选择档位。
 
+**Online Player**: [https://abrplayer.pp-cdn.org/](https://abrplayer.pp-cdn.org/)
+
 ## 目录
 
 | 路径 | 说明 |

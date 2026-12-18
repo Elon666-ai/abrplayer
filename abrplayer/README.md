@@ -8,7 +8,7 @@
 ## 1. 产品概述
 **ABRPlayer.js** 是一个基于腾讯云 `TCPlayer` SDK 封装的高级 WebRTC 播放器控制器。它专为弱网环境下的直播场景设计，通过内置的 **自适应码率 (ABR)** 状态机、**故障自愈**机制以及**视觉无缝优化**，解决了原生 WebRTC 在网络波动时容易卡死、黑屏或画质不佳的问题。
 
-*   **Demo**: [https://abrplayer.example.com/](https://abrplayer.example.com/)
+*   **Online Player**: [https://abrplayer.pp-cdn.org/](https://abrplayer.pp-cdn.org/)
 *   **适用场景**: 高频互动的 WebRTC 直播、弱网环境（4G/3G 切换）、多码率自适应播放。
 
 ---
