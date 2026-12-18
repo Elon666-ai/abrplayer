@@ -7,15 +7,14 @@
     <title>WebRTC Player(tencent)</title>
     <link rel="icon" href="./favicon.ico">
     <link type="text/css" rel="stylesheet" href="./css/materialize.min.css">
-  <link type="text/css" rel="stylesheet" href="./css/main.css?v=1.0.30">
+  <link type="text/css" rel="stylesheet" href="./css/main.css?v=1.0.31">
   </head>
   <body>
     <link href="https://fonts.googleapis.com/icon?family=Material+Icons" rel="stylesheet">
 
-    <nav id="sideNav" class="side-nav">
-      <a href="#" id="navAutoPlay" class="side-nav-item active">Auto Play</a>
-      <a href="#" id="navManualPlay" class="side-nav-item">Manual Play</a>
-      <a href="#" id="navApiDoc" class="side-nav-item">API Document</a>
+    <nav class="app-tabs" role="tablist" aria-label="Player pages">
+      <button type="button" id="tabAutoPlay" class="app-tab active" role="tab" aria-selected="true">Auto Play</button>
+      <button type="button" id="tabManualPlay" class="app-tab" role="tab" aria-selected="false">Manual Play &amp; API Doc</button>
     </nav>
 
     <!-- <nav class="blue darken-1">
@@ -381,7 +380,7 @@ frame.contentWindow.postMessage({
     <script src="./js/ppcdn/ppcdn.js?v=1.0.83"></script>
     <script src="./js/v3/http-stream.js?v=1.0.3"></script>
     <script src="./js/v3/live-preview.js?v=5"></script>
-    <script src="./js/v3/main.js?v=1.0.72"></script>
+    <script src="./js/v3/main.js?v=1.0.73"></script>
 
     <!-- <script src="./js/main-v1.0.3.js"></script> -->
   </body>

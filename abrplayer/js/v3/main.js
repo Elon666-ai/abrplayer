@@ -681,7 +681,6 @@ function setQualitySelectValue(quality) {
 
 async function applyEmbedCommand(command) {
   if (!command) return;
-  if (pageMode === 'apidoc') return;
 
   const commandId = `cmd-${++embedCommandSeq}`;
   lastEmbedCommandId = commandId;
@@ -869,7 +868,6 @@ function setCdnLine(value) {
 function restartCdnLine(line, continueCdnStartup) {
   selectCdnLine(line);
   syncCdnSelectValue();
-  if (pageMode === 'apidoc') return;
 
   playRequestSeq++;
   // Keep the current frame visible while the other CDN line starts up.
@@ -1274,17 +1272,21 @@ function setPageMode(mode) {
   pageMode = mode === 'manual' ? 'manual' : 'auto';
   const isManual = pageMode === 'manual';
 
-  const navAuto = document.getElementById('navAutoPlay');
-  const navManual = document.getElementById('navManualPlay');
-  const navApiDoc = document.getElementById('navApiDoc');
-  if (navAuto) navAuto.classList.toggle('active', !isManual);
-  if (navManual) navManual.classList.toggle('active', isManual);
-  if (navApiDoc) navApiDoc.classList.remove('active');
+  const tabAuto = document.getElementById('tabAutoPlay');
+  const tabManual = document.getElementById('tabManualPlay');
+  if (tabAuto) {
+    tabAuto.classList.toggle('active', !isManual);
+    tabAuto.setAttribute('aria-selected', String(!isManual));
+  }
+  if (tabManual) {
+    tabManual.classList.toggle('active', isManual);
+    tabManual.setAttribute('aria-selected', String(isManual));
+  }
 
   const playerPage = document.querySelector('.player-page');
   const apiDocPage = document.getElementById('apiDocPage');
   if (playerPage) playerPage.style.display = '';
-  if (apiDocPage) apiDocPage.style.display = 'none';
+  if (apiDocPage) apiDocPage.style.display = isManual ? '' : 'none';
 
   const autoRow = document.getElementById('autoSelectorRow');
   const manualRow = document.getElementById('manualSelectorRow');
@@ -1312,30 +1314,6 @@ function setPageMode(mode) {
     populateQualitySelect();
     updateAutoWebrtcUrlPreview();
   }
-}
-
-function setApiDocPage() {
-  cancelPlayAttempt();
-  livePreview.stop();
-  playRequestSeq++;
-  pageMode = 'apidoc';
-  const navAuto = document.getElementById('navAutoPlay');
-  const navManual = document.getElementById('navManualPlay');
-  const navApiDoc = document.getElementById('navApiDoc');
-  if (navAuto) navAuto.classList.remove('active');
-  if (navManual) navManual.classList.remove('active');
-  if (navApiDoc) navApiDoc.classList.add('active');
-
-  const playerPage = document.querySelector('.player-page');
-  const apiDocPage = document.getElementById('apiDocPage');
-  if (playerPage) playerPage.style.display = 'none';
-  if (apiDocPage) apiDocPage.style.display = '';
-
-  destroyPlayer();
-  autoSelectActive = false;
-  if (monitorTimer) { clearInterval(monitorTimer); monitorTimer = null; }
-  startPlayTime = 0;
-  currentWebrtcUrl = null;
 }
 
 let manualPreviewRequestId = 0;
@@ -2231,23 +2209,17 @@ $('#stopPlay').on('click', function() {
   $('ul.stat').empty();
 });
 
-$('#navAutoPlay').on('click', async function(event) {
+$('#tabAutoPlay').on('click', async function(event) {
   event.preventDefault();
   if (pageMode === 'auto') return;
   setPageMode('auto');
   await startSelectedQuality();
 });
 
-$('#navManualPlay').on('click', function(event) {
+$('#tabManualPlay').on('click', function(event) {
   event.preventDefault();
   if (pageMode === 'manual') return;
   setPageMode('manual');
-});
-
-$('#navApiDoc').on('click', function(event) {
-  event.preventDefault();
-  if (pageMode === 'apidoc') return;
-  setApiDocPage();
 });
 
 $('#manual-path').on('keydown', function(event) {
